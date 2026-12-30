@@ -236,11 +236,22 @@ export default function App() {
           const contentType = response.headers.get('content-type') || '';
           const rawBody = await response.text();
           if (!contentType.includes('application/json')) {
-            const err = new Error(
-              'Handwriting reading service could not respond. On Netlify, verify netlify.toml and set GEMINI_API_KEY in Site configuration > Environment variables, then redeploy.'
-            );
+            let msg = 'Reading service did not respond properly. Please try again.';
+            let code = 'SERVER_UNAVAILABLE';
+            if (response.status === 502 || response.status === 504) {
+              msg = 'Reading timed out on the server. Retrying with an optimized image...';
+              code = 'GATEWAY_TIMEOUT';
+            } else if (response.status === 413) {
+              msg = 'Image is too large for upload. Please try a smaller photo.';
+              code = 'PAYLOAD_TOO_LARGE';
+            } else if (response.status === 404) {
+              msg =
+                'Server reading function (/api/ocr) was not found. On Netlify, deploy the full GitHub repository including netlify.toml and netlify/functions.';
+              code = 'FUNCTION_NOT_FOUND';
+            }
+            const err = new Error(msg);
             (err as Error & { status?: number; code?: string }).status = response.status;
-            (err as Error & { status?: number; code?: string }).code = 'SERVER_UNAVAILABLE';
+            (err as Error & { status?: number; code?: string }).code = code;
             throw err;
           }
           const payload = JSON.parse(rawBody) as {
@@ -262,7 +273,7 @@ export default function App() {
 
         let result: ExtractedContent;
         try {
-          result = await executeAttempt(2000, 0.9);
+          result = await executeAttempt(1800, 0.88);
         } catch (firstErr) {
           const typedErr = firstErr as Error & { status?: number; code?: string };
           const status = typedErr?.status;
@@ -270,7 +281,7 @@ export default function App() {
           const isPermanent =
             code === 'MISSING_API_KEY' ||
             code === 'INVALID_API_KEY' ||
-            code === 'SERVER_UNAVAILABLE' ||
+            code === 'FUNCTION_NOT_FOUND' ||
             status === 400 ||
             status === 401 ||
             status === 403 ||
@@ -279,9 +290,9 @@ export default function App() {
           if (isPermanent) {
             throw firstErr;
           }
-          // One automatic retry with crisp 1600px JPEG on transient network/timeout errors
-          await new Promise((r) => setTimeout(r, 500));
-          result = await executeAttempt(1600, 0.85);
+          // One automatic retry with slightly smaller crisp JPEG for timeouts / large photos
+          await new Promise((r) => setTimeout(r, 400));
+          result = await executeAttempt(1400, 0.82);
         }
         const updatedDoc: ScannedDocument = {
           ...doc,

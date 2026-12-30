@@ -34,16 +34,20 @@ export function resolveGeminiApiKey(): string {
     globalThis as { Netlify?: { env?: { get?: (key: string) => string | undefined } } }
   ).Netlify?.env;
 
-  const candidates = [
-    process.env.GEMINI_API_KEY,
-    netlifyEnv?.get?.('GEMINI_API_KEY'),
-    process.env.GOOGLE_API_KEY,
-    netlifyEnv?.get?.('GOOGLE_API_KEY'),
+  const keyNames = [
+    'GEMINI_API_KEY',
+    'GOOGLE_API_KEY',
+    'GOOGLE_GEMINI_API_KEY',
+    'GEMINI_KEY',
   ];
 
-  for (const val of candidates) {
-    if (typeof val === 'string' && val.trim()) {
-      return val.trim();
+  for (const name of keyNames) {
+    const candidates = [process.env[name], netlifyEnv?.get?.(name)];
+    for (const val of candidates) {
+      if (typeof val === 'string') {
+        const cleaned = val.trim().replace(/^["']|["']$/g, '').trim();
+        if (cleaned) return cleaned;
+      }
     }
   }
   return '';
@@ -541,7 +545,7 @@ function formatApiError(err: unknown): { status: number; message: string; code?:
       status: 503,
       code: 'MISSING_API_KEY',
       message:
-        'Please set GEMINI_API_KEY in Netlify → Site configuration → Environment variables, then redeploy.',
+        'GEMINI_API_KEY is not set on this host. Add GEMINI_API_KEY in Netlify → Site configuration → Environment variables, then redeploy.',
     };
   }
   if (
@@ -728,10 +732,11 @@ export async function handleOcrRequest(
       buildModeInstruction(body.mode),
     ].join(' ');
 
-    const primaryThinking = 'medium' as const;
+    // Use 'low' thinking on gemini-3.5-flash-lite (~2.5-3.5s) so it stays accurate AND fast under Netlify's 10s limit
+    const primaryThinking = 'low' as const;
     let lastErr: unknown = null;
 
-    // Step 1: High-accuracy structured JSON on gemini-3.5-flash-lite with medium thinking (~2s, exact)
+    // Step 1: High-accuracy line/column/size structured JSON on gemini-3.5-flash-lite
     try {
       const result = await callStructuredOcr(
         ai,
