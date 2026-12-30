@@ -114,22 +114,14 @@ function applyA4SheetLayout(
 }
 
 function buildWorksheetFromTable(
-  table: ExtractedTable,
-  title: string,
-  language: string
+  table: ExtractedTable
 ): XLSX.WorkSheet {
   const fullColCount = Math.max(
     table.headers.length,
     ...table.rows.map((r) => r.length),
-    2
+    1
   );
   const aoa: (string | number)[][] = [];
-  const dateStr = new Date().toLocaleDateString();
-
-  // Neat A4 document heading rows
-  aoa.push([title]);
-  aoa.push([`${table.sheetName}  |  Language: ${language}  |  Date: ${dateStr}  |  Layout: A4`]);
-  aoa.push([]);
 
   if (table.headers.length > 0) {
     aoa.push(table.headers);
@@ -139,10 +131,6 @@ function buildWorksheetFromTable(
   }
 
   const ws = XLSX.utils.aoa_to_sheet(aoa);
-  ws['!merges'] = [
-    { s: { r: 0, c: 0 }, e: { r: 0, c: fullColCount - 1 } },
-    { s: { r: 1, c: 0 }, e: { r: 1, c: fullColCount - 1 } },
-  ];
 
   // Auto-calculate balanced A4 column widths
   const maxTotalBudget = fullColCount > 5 ? 115 : 88;
@@ -160,93 +148,132 @@ function buildWorksheetFromTable(
       ? rawWidths.map((w) => Math.max(10, Math.floor((w / sumW) * maxTotalBudget)))
       : rawWidths;
 
-  const rowHeights = aoa.map((_, idx) => {
-    if (idx === 0) return 28;
-    if (idx === 1) return 20;
-    if (idx === 2) return 10;
-    if (idx === 3) return 24;
-    return 20;
-  });
-
+  const rowHeights = aoa.map((_, idx) => (idx === 0 && table.headers.length > 0 ? 22 : 20));
   applyA4SheetLayout(ws, scaledWidths, rowHeights);
   return ws;
 }
 
-function buildLineByLineWorksheet(content: ExtractedContent): XLSX.WorkSheet {
-  const text = getEffectiveText(content);
-  const lines = text
-    .replace(/\r\n/g, '\n')
-    .split('\n')
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0);
-  const stats = computeWordStats(text);
-  const dateStr = new Date().toLocaleDateString();
-
-  const aoa: (string | number)[][] = [
-    [content.title],
-    [
-      `Language: ${content.detectedLanguage}  |  Lines: ${stats.totalLines}  |  Total Words: ${stats.totalWords}  |  Commas: ${stats.totalCommas}  |  Date: ${dateStr}  |  A4`,
-    ],
-    [],
-    ['Line #', 'Exact Text (Every Word, Spelling & Comma Kept)', 'Words', 'Commas'],
-  ];
-
-  lines.forEach((line, idx) => {
-    aoa.push([idx + 1, line, countWordsInLine(line), countCommas(line)]);
-  });
-  aoa.push(['', 'TOTAL (WITH REPEATS & COMMAS)', stats.totalWords, stats.totalCommas]);
-
-  const ws = XLSX.utils.aoa_to_sheet(aoa);
-  ws['!merges'] = [
-    { s: { r: 0, c: 0 }, e: { r: 0, c: 3 } },
-    { s: { r: 1, c: 0 }, e: { r: 1, c: 3 } },
-  ];
-
-  const rowHeights = aoa.map((row, idx) => {
-    if (idx === 0) return 28;
-    if (idx === 1) return 20;
-    if (idx === 2) return 10;
-    if (idx === 3) return 24;
-    const len = String(row[1] ?? '').length;
-    return len > 68 ? Math.min(84, Math.ceil(len / 64) * 18) : 21;
-  });
-
-  applyA4SheetLayout(ws, [8, 62, 10, 10], rowHeights);
-  return ws;
+function getRowHeightForSize(size?: string): number {
+  switch (size) {
+    case 'xlarge':
+      return 30;
+    case 'large':
+      return 25;
+    case 'small':
+      return 17;
+    default:
+      return 20;
+  }
 }
 
-function buildWordCountWorksheet(content: ExtractedContent): XLSX.WorkSheet {
-  const text = getEffectiveText(content);
-  const stats = computeWordStats(text);
+function getDocxHalfPointsForSize(size?: string): number {
+  switch (size) {
+    case 'xlarge':
+      return 36; // 18pt
+    case 'large':
+      return 28; // 14pt
+    case 'small':
+      return 19; // 9.5pt
+    default:
+      return 22; // 11pt
+  }
+}
 
-  const aoa: (string | number)[][] = [
-    [`${content.title} — Word Count Report`],
-    [
-      `Total Lines: ${stats.totalLines}  |  Total Words: ${stats.totalWords}  |  Unique Words: ${stats.uniqueWords}  |  Repeated Words: ${stats.repeatedWords.length}`,
-    ],
-    [],
-    ['S. No.', 'Word', 'Repeat Count'],
-  ];
+function getDocxAlignment(align?: string) {
+  if (align === 'center') return AlignmentType.CENTER;
+  if (align === 'right') return AlignmentType.RIGHT;
+  return AlignmentType.LEFT;
+}
 
-  stats.allFrequencies.forEach((item, idx) => {
-    aoa.push([idx + 1, item.word, item.count]);
+function buildExactTextWorksheet(content: ExtractedContent): XLSX.WorkSheet {
+  const structuredLines =
+    content.lineByLine && content.lineByLine.length > 0
+      ? content.lineByLine
+      : getEffectiveText(content)
+          .replace(/\r\n/g, '\n')
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .map((text, idx) => ({
+            lineNumber: idx + 1,
+            text,
+            wordCount: countWordsInLine(text),
+            commaCount: countCommas(text),
+            cells: [text],
+            size: 'normal' as const,
+            bold: false,
+            align: 'left' as const,
+          }));
+
+  if (structuredLines.length === 0) {
+    const emptyWs = XLSX.utils.aoa_to_sheet([['']]);
+    applyA4SheetLayout(emptyWs, [88], [20]);
+    return emptyWs;
+  }
+
+  // Determine max column count across all lines (line-wise + column-wise layout)
+  const maxCols = Math.max(
+    1,
+    ...structuredLines.map((line) =>
+      Array.isArray(line.cells) && line.cells.length > 1 ? line.cells.length : 1
+    )
+  );
+
+  // ONLY the exact written words, spellings, commas, and columns — zero extra clutter
+  const aoa: (string | number)[][] = structuredLines.map((line) => {
+    const rowCells =
+      Array.isArray(line.cells) && line.cells.length > 1 ? line.cells : [line.text];
+    const padded = rowCells.map((cell) => (maxCols > 1 ? parseCellValue(cell) : cell));
+    while (padded.length < maxCols) padded.push('');
+    return padded;
   });
 
   const ws = XLSX.utils.aoa_to_sheet(aoa);
-  ws['!merges'] = [
-    { s: { r: 0, c: 0 }, e: { r: 0, c: 2 } },
-    { s: { r: 1, c: 0 }, e: { r: 1, c: 2 } },
-  ];
 
-  const rowHeights = aoa.map((_, idx) => {
-    if (idx === 0) return 28;
-    if (idx === 1) return 20;
-    if (idx === 2) return 10;
-    if (idx === 3) return 24;
-    return 20;
+  // Merge single-column lines cleanly across all columns when the page mixes headings + columns
+  const merges: XLSX.Range[] = [];
+  if (maxCols > 1) {
+    structuredLines.forEach((line, rIdx) => {
+      const isSingle = !Array.isArray(line.cells) || line.cells.length <= 1;
+      if (isSingle) {
+        merges.push({ s: { r: rIdx, c: 0 }, e: { r: rIdx, c: maxCols - 1 } });
+      }
+    });
+    if (merges.length > 0) {
+      ws['!merges'] = merges;
+    }
+  }
+
+  // Auto-calculate balanced A4 column widths
+  const maxBudget = maxCols > 5 ? 115 : 88;
+  const rawWidths: number[] = [];
+  for (let c = 0; c < maxCols; c++) {
+    let maxLen = 6;
+    structuredLines.forEach((line) => {
+      const isMulti = Array.isArray(line.cells) && line.cells.length > 1;
+      if (maxCols > 1 && !isMulti) return;
+      const val = isMulti ? line.cells![c] ?? '' : line.text;
+      maxLen = Math.max(maxLen, val.length);
+    });
+    rawWidths.push(Math.min(Math.max(maxLen + 4, maxCols === 1 ? 88 : 10), maxCols === 1 ? 92 : 44));
+  }
+  const sumW = rawWidths.reduce((a, b) => a + b, 0);
+  const colWidths =
+    sumW > maxBudget
+      ? rawWidths.map((w) => Math.max(9, Math.floor((w / sumW) * maxBudget)))
+      : rawWidths;
+
+  const rowHeights = structuredLines.map((line) => {
+    const baseH = getRowHeightForSize(line.size);
+    const maxLen = Math.max(
+      line.text.length,
+      ...(Array.isArray(line.cells) ? line.cells.map((c) => c.length) : [0])
+    );
+    const wrapLines = maxLen > 78 ? Math.ceil(maxLen / 74) : 1;
+    return Math.min(110, Math.max(baseH, wrapLines * (baseH - 2)));
   });
 
-  applyA4SheetLayout(ws, [10, 56, 18], rowHeights);
+  applyA4SheetLayout(ws, colWidths, rowHeights);
   return ws;
 }
 
@@ -257,24 +284,20 @@ export function buildExcelBlob(content: ExtractedContent): Blob {
   if (content.tables.length > 0) {
     for (const table of content.tables) {
       const sheetName = uniqueSheetName(table.sheetName || 'Data', used);
-      XLSX.utils.book_append_sheet(
-        wb,
-        buildWorksheetFromTable(table, content.title, content.detectedLanguage),
-        sheetName
-      );
+      XLSX.utils.book_append_sheet(wb, buildWorksheetFromTable(table), sheetName);
     }
+    XLSX.utils.book_append_sheet(
+      wb,
+      buildExactTextWorksheet(content),
+      uniqueSheetName('Text', used)
+    );
+  } else {
+    XLSX.utils.book_append_sheet(
+      wb,
+      buildExactTextWorksheet(content),
+      uniqueSheetName('Sheet1', used)
+    );
   }
-
-  XLSX.utils.book_append_sheet(
-    wb,
-    buildLineByLineWorksheet(content),
-    uniqueSheetName('Every Line', used)
-  );
-  XLSX.utils.book_append_sheet(
-    wb,
-    buildWordCountWorksheet(content),
-    uniqueSheetName('Word Count', used)
-  );
 
   const arrayBuffer = XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer;
   return new Blob([arrayBuffer], {
@@ -286,42 +309,6 @@ export function buildCombinedExcelBlob(docs: ScannedDocument[]): Blob {
   const wb = XLSX.utils.book_new();
   const used = new Set<string>();
 
-  const summaryRows: (string | number)[][] = [
-    ['Handwriting Converter — Combined A4 Workbook'],
-    [`Total Pages: ${docs.filter((d) => d.data).length}  |  Generated: ${new Date().toLocaleDateString()}`],
-    [],
-    ['Page #', 'Document Title', 'Language', 'Total Lines', 'Total Words'],
-  ];
-
-  let grandLines = 0;
-  let grandWords = 0;
-  docs.forEach((doc, idx) => {
-    if (!doc.data) return;
-    const stats = computeWordStats(getEffectiveText(doc.data));
-    grandLines += stats.totalLines;
-    grandWords += stats.totalWords;
-    summaryRows.push([
-      idx + 1,
-      doc.data.title,
-      doc.data.detectedLanguage,
-      stats.totalLines,
-      stats.totalWords,
-    ]);
-  });
-  summaryRows.push(['', 'TOTAL', '', grandLines, grandWords]);
-
-  const summaryWs = XLSX.utils.aoa_to_sheet(summaryRows);
-  summaryWs['!merges'] = [
-    { s: { r: 0, c: 0 }, e: { r: 0, c: 4 } },
-    { s: { r: 1, c: 0 }, e: { r: 1, c: 4 } },
-  ];
-  applyA4SheetLayout(
-    summaryWs,
-    [10, 36, 18, 12, 14],
-    summaryRows.map((_, i) => (i === 0 ? 28 : i === 3 ? 24 : 20))
-  );
-  XLSX.utils.book_append_sheet(wb, summaryWs, uniqueSheetName('Summary', used));
-
   docs.forEach((doc, idx) => {
     if (!doc.data) return;
     const prefix = `P${idx + 1}`;
@@ -329,16 +316,17 @@ export function buildCombinedExcelBlob(docs: ScannedDocument[]): Blob {
       doc.data.tables.forEach((table) => {
         XLSX.utils.book_append_sheet(
           wb,
-          buildWorksheetFromTable(table, doc.data!.title, doc.data!.detectedLanguage),
+          buildWorksheetFromTable(table),
           uniqueSheetName(`${prefix} ${table.sheetName || 'Table'}`, used)
         );
       });
+    } else {
+      XLSX.utils.book_append_sheet(
+        wb,
+        buildExactTextWorksheet(doc.data),
+        uniqueSheetName(`${prefix}`, used)
+      );
     }
-    XLSX.utils.book_append_sheet(
-      wb,
-      buildLineByLineWorksheet(doc.data),
-      uniqueSheetName(`${prefix} Lines`, used)
-    );
   });
 
   const arrayBuffer = XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer;
@@ -356,306 +344,185 @@ function createStyledBorder(color = '94A3B8') {
 }
 
 function createDocxSectionsForDocument(
-  content: ExtractedContent,
-  fileName: string
+  content: ExtractedContent
 ): (Paragraph | Table)[] {
   const children: (Paragraph | Table)[] = [];
   const fullText = getEffectiveText(content);
-  const stats = computeWordStats(fullText);
 
-  // Colored A4 Title Banner
-  children.push(
-    new Table({
-      width: { size: 100, type: WidthType.PERCENTAGE },
-      rows: [
-        new TableRow({
-          children: [
-            new TableCell({
-              shading: { type: ShadingType.CLEAR, color: 'auto', fill: '1E40AF' },
-              margins: { top: 140, bottom: 140, left: 180, right: 180 },
-              borders: {
-                top: createStyledBorder('1E40AF'),
-                bottom: createStyledBorder('1E40AF'),
-                left: createStyledBorder('1E40AF'),
-                right: createStyledBorder('1E40AF'),
-              },
-              children: [
-                new Paragraph({
-                  children: [
-                    new TextRun({
-                      text: content.title,
-                      bold: true,
-                      size: 32,
-                      color: 'FFFFFF',
-                    }),
-                  ],
-                }),
-                new Paragraph({
-                  spacing: { before: 40 },
-                  children: [
-                    new TextRun({
-                      text: `${fileName}  ·  ${content.detectedLanguage}  ·  A4 Size`,
-                      size: 18,
-                      color: 'DBEAFE',
-                    }),
-                  ],
-                }),
-              ],
-            }),
-          ],
-        }),
-      ],
-    })
-  );
+  // If the handwritten page has structured tables, print only those clean tables verbatim
+  if (content.tables.length > 0) {
+    for (const table of content.tables) {
+      const colCount = Math.max(table.headers.length, ...table.rows.map((r) => r.length), 1);
+      const colWidthPercent = Math.floor(100 / colCount);
+      const border = createStyledBorder('64748B');
+      const rows: TableRow[] = [];
 
-  children.push(new Paragraph({ spacing: { after: 120 } }));
-
-  // Neat 4-column A4 Summary Strip
-  const summaryCells = [
-    { label: 'Total Lines', value: String(stats.totalLines), fill: 'EEF2FF', color: '3730A3' },
-    { label: 'Total Words', value: String(stats.totalWords), fill: 'FFFBEB', color: '9A3412' },
-    { label: 'Unique Words', value: String(stats.uniqueWords), fill: 'F0FDFA', color: '0F766E' },
-    { label: 'Repeated Words', value: String(stats.repeatedWords.length), fill: 'F5F3FF', color: '6D28D9' },
-  ];
-
-  children.push(
-    new Table({
-      width: { size: 100, type: WidthType.PERCENTAGE },
-      rows: [
-        new TableRow({
-          children: summaryCells.map(
-            (cell) =>
-              new TableCell({
-                width: { size: 25, type: WidthType.PERCENTAGE },
-                shading: { type: ShadingType.CLEAR, color: 'auto', fill: cell.fill },
-                margins: { top: 80, bottom: 80, left: 100, right: 100 },
-                borders: {
-                  top: createStyledBorder(cell.color),
-                  bottom: createStyledBorder(cell.color),
-                  left: createStyledBorder(cell.color),
-                  right: createStyledBorder(cell.color),
-                },
-                children: [
-                  new Paragraph({
-                    alignment: AlignmentType.CENTER,
-                    children: [
-                      new TextRun({ text: cell.label, bold: true, size: 17, color: cell.color }),
-                    ],
-                  }),
-                  new Paragraph({
-                    alignment: AlignmentType.CENTER,
-                    children: [
-                      new TextRun({ text: cell.value, bold: true, size: 26, color: cell.color }),
-                    ],
-                  }),
-                ],
-              })
-          ),
-        }),
-      ],
-    })
-  );
-
-  // Exact Line-by-Line Table (fits A4 width cleanly)
-  const lines = fullText
-    .replace(/\r\n/g, '\n')
-    .split('\n')
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0);
-
-  if (lines.length > 0) {
-    children.push(
-      new Paragraph({
-        text: 'Line-by-Line Exact Transcription',
-        heading: HeadingLevel.HEADING_2,
-        spacing: { before: 220, after: 100 },
-      })
-    );
-
-    const border = createStyledBorder('94A3B8');
-    const lineRows: TableRow[] = [
-      new TableRow({
-        tableHeader: true,
-        children: [
-          { text: 'Line', width: 9, align: AlignmentType.CENTER },
-          { text: 'Exact Text (Every Spelling & Comma Kept)', width: 69, align: AlignmentType.LEFT },
-          { text: 'Words', width: 11, align: AlignmentType.RIGHT },
-          { text: 'Commas', width: 11, align: AlignmentType.RIGHT },
-        ].map(
-          (h) =>
-            new TableCell({
-              width: { size: h.width, type: WidthType.PERCENTAGE },
-              shading: { type: ShadingType.CLEAR, color: 'auto', fill: '1E40AF' },
-              margins: { top: 80, bottom: 80, left: 85, right: 85 },
-              borders: { top: border, bottom: border, left: border, right: border },
-              children: [
-                new Paragraph({
-                  alignment: h.align,
-                  children: [new TextRun({ text: h.text, bold: true, size: 18, color: 'FFFFFF' })],
-                }),
-              ],
-            })
-        ),
-      }),
-      ...lines.map(
-        (line, idx) =>
+      if (table.headers.length > 0) {
+        rows.push(
           new TableRow({
-            children: [
-              new TableCell({
-                width: { size: 9, type: WidthType.PERCENTAGE },
-                shading:
-                  idx % 2 === 1
-                    ? { type: ShadingType.CLEAR, color: 'auto', fill: 'F8FAFC' }
-                    : undefined,
-                margins: { top: 65, bottom: 65, left: 70, right: 70 },
-                borders: { top: border, bottom: border, left: border, right: border },
-                children: [
-                  new Paragraph({
-                    alignment: AlignmentType.CENTER,
-                    children: [new TextRun({ text: String(idx + 1), size: 19, color: '3730A3' })],
-                  }),
-                ],
-              }),
-              new TableCell({
-                width: { size: 69, type: WidthType.PERCENTAGE },
-                shading:
-                  idx % 2 === 1
-                    ? { type: ShadingType.CLEAR, color: 'auto', fill: 'F8FAFC' }
-                    : undefined,
-                margins: { top: 65, bottom: 65, left: 95, right: 95 },
-                borders: { top: border, bottom: border, left: border, right: border },
-                children: [
-                  new Paragraph({
-                    children: [new TextRun({ text: line, size: 20, color: '0F172A' })],
-                  }),
-                ],
-              }),
-              new TableCell({
-                width: { size: 11, type: WidthType.PERCENTAGE },
-                shading:
-                  idx % 2 === 1
-                    ? { type: ShadingType.CLEAR, color: 'auto', fill: 'F8FAFC' }
-                    : undefined,
-                margins: { top: 65, bottom: 65, left: 70, right: 70 },
-                borders: { top: border, bottom: border, left: border, right: border },
-                children: [
-                  new Paragraph({
-                    alignment: AlignmentType.RIGHT,
-                    children: [
-                      new TextRun({
-                        text: String(countWordsInLine(line)),
-                        bold: true,
-                        size: 19,
-                        color: '9A3412',
-                      }),
-                    ],
-                  }),
-                ],
-              }),
-              new TableCell({
-                width: { size: 11, type: WidthType.PERCENTAGE },
-                shading:
-                  idx % 2 === 1
-                    ? { type: ShadingType.CLEAR, color: 'auto', fill: 'F8FAFC' }
-                    : undefined,
-                margins: { top: 65, bottom: 65, left: 70, right: 70 },
-                borders: { top: border, bottom: border, left: border, right: border },
-                children: [
-                  new Paragraph({
-                    alignment: AlignmentType.RIGHT,
-                    children: [
-                      new TextRun({
-                        text: String(countCommas(line)),
-                        bold: true,
-                        size: 19,
-                        color: 'BE123C',
-                      }),
-                    ],
-                  }),
-                ],
-              }),
-            ],
+            tableHeader: true,
+            children: Array.from({ length: colCount }).map(
+              (_, idx) =>
+                new TableCell({
+                  width: { size: colWidthPercent, type: WidthType.PERCENTAGE },
+                  margins: { top: 80, bottom: 80, left: 100, right: 100 },
+                  borders: { top: border, bottom: border, left: border, right: border },
+                  children: [
+                    new Paragraph({
+                      children: [
+                        new TextRun({
+                          text: table.headers[idx] ?? '',
+                          bold: true,
+                          size: 20,
+                          color: '0F172A',
+                        }),
+                      ],
+                    }),
+                  ],
+                })
+            ),
           })
-      ),
-    ];
+        );
+      }
 
-    children.push(
-      new Table({
-        width: { size: 100, type: WidthType.PERCENTAGE },
-        rows: lineRows,
-      })
-    );
-  }
-
-  // Structured Data Tables (if present)
-  for (const table of content.tables) {
-    children.push(
-      new Paragraph({
-        text: table.sheetName || 'Data Table',
-        heading: HeadingLevel.HEADING_2,
-        spacing: { before: 240, after: 100 },
-      })
-    );
-
-    const colCount = Math.max(table.headers.length, ...table.rows.map((r) => r.length), 1);
-    const colWidthPercent = Math.floor(100 / colCount);
-    const border = createStyledBorder('64748B');
-    const rows: TableRow[] = [];
-
-    if (table.headers.length > 0) {
-      rows.push(
-        new TableRow({
-          tableHeader: true,
-          children: Array.from({ length: colCount }).map(
-            (_, idx) =>
-              new TableCell({
+      table.rows.forEach((row) => {
+        rows.push(
+          new TableRow({
+            children: Array.from({ length: colCount }).map((_, idx) => {
+              const value = row[idx] ?? '';
+              const isNumeric = /^[\d,.-]+$/.test(value.trim()) && value.trim().length > 0;
+              return new TableCell({
                 width: { size: colWidthPercent, type: WidthType.PERCENTAGE },
-                shading: { type: ShadingType.CLEAR, color: 'auto', fill: '047857' },
-                margins: { top: 80, bottom: 80, left: 100, right: 100 },
+                margins: { top: 65, bottom: 65, left: 100, right: 100 },
                 borders: { top: border, bottom: border, left: border, right: border },
                 children: [
                   new Paragraph({
-                    children: [
-                      new TextRun({
-                        text: table.headers[idx] ?? '',
-                        bold: true,
-                        size: 19,
-                        color: 'FFFFFF',
-                      }),
-                    ],
+                    alignment: isNumeric ? AlignmentType.RIGHT : AlignmentType.LEFT,
+                    children: [new TextRun({ text: value, size: 20, color: '0F172A' })],
                   }),
                 ],
-              })
-          ),
+              });
+            }),
+          })
+        );
+      });
+
+      children.push(
+        new Table({
+          width: { size: 100, type: WidthType.PERCENTAGE },
+          rows,
         })
       );
+      children.push(new Paragraph({ spacing: { after: 160 } }));
+    }
+    return children;
+  }
+
+  // Otherwise print line-wise, column-wise, and in matching relative text size/bold/alignment on A4
+  const structuredLines =
+    content.lineByLine && content.lineByLine.length > 0
+      ? content.lineByLine
+      : fullText
+          .replace(/\r\n/g, '\n')
+          .split('\n')
+          .map((l) => l.trim())
+          .filter((l) => l.length > 0)
+          .map((text, idx) => ({
+            lineNumber: idx + 1,
+            text,
+            wordCount: countWordsInLine(text),
+            commaCount: countCommas(text),
+            cells: [text],
+            size: 'normal' as const,
+            bold: false,
+            align: 'left' as const,
+          }));
+
+  if (structuredLines.length === 0) {
+    children.push(new Paragraph({ children: [new TextRun({ text: '', size: 22 })] }));
+    return children;
+  }
+
+  const noBorder = { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' };
+  const fontFace = {
+    ascii: 'Calibri',
+    hAnsi: 'Calibri',
+    cs: 'Noto Sans Devanagari',
+    eastAsia: 'Noto Sans Devanagari',
+  };
+
+  let idx = 0;
+  while (idx < structuredLines.length) {
+    const line = structuredLines[idx];
+    const isMultiCol = Array.isArray(line.cells) && line.cells.length > 1;
+
+    if (!isMultiCol) {
+      const sizePt = getDocxHalfPointsForSize(line.size);
+      children.push(
+        new Paragraph({
+          alignment: getDocxAlignment(line.align),
+          spacing: {
+            before: line.size === 'xlarge' || line.size === 'large' ? 80 : 0,
+            after: line.size === 'xlarge' ? 140 : line.size === 'large' ? 100 : 80,
+            line: Math.round(sizePt * 14),
+          },
+          children: [
+            new TextRun({
+              text: line.text,
+              size: sizePt,
+              bold: Boolean(line.bold),
+              color: '0F172A',
+              font: fontFace,
+            }),
+          ],
+        })
+      );
+      idx += 1;
+      continue;
     }
 
-    table.rows.forEach((row, rIdx) => {
-      rows.push(
+    // Group consecutive multi-column lines with the same column count so they align vertically
+    const colCount = line.cells!.length;
+    const group = [];
+    while (
+      idx < structuredLines.length &&
+      Array.isArray(structuredLines[idx].cells) &&
+      structuredLines[idx].cells!.length === colCount
+    ) {
+      group.push(structuredLines[idx]);
+      idx += 1;
+    }
+
+    const colWidthPercent = Math.floor(100 / colCount);
+    const rows = group.map(
+      (rowLine) =>
         new TableRow({
-          children: Array.from({ length: colCount }).map((_, idx) => {
-            const value = row[idx] ?? '';
-            const isNumeric = /^[\d,.-]+$/.test(value.trim()) && value.trim().length > 0;
+          children: rowLine.cells!.map((cellVal, cIdx) => {
+            const trimmed = cellVal.trim();
+            const isNum = /^[\d,.-]+$/.test(trimmed) && trimmed.length > 0 && cIdx > 0;
+            const sizePt = getDocxHalfPointsForSize(rowLine.size);
             return new TableCell({
               width: { size: colWidthPercent, type: WidthType.PERCENTAGE },
-              shading:
-                rIdx % 2 === 1
-                  ? { type: ShadingType.CLEAR, color: 'auto', fill: 'F0FDF4' }
-                  : undefined,
-              margins: { top: 65, bottom: 65, left: 100, right: 100 },
-              borders: { top: border, bottom: border, left: border, right: border },
+              borders: { top: noBorder, bottom: noBorder, left: noBorder, right: noBorder },
+              margins: { top: 45, bottom: 45, left: 60, right: 60 },
               children: [
                 new Paragraph({
-                  alignment: isNumeric ? AlignmentType.RIGHT : AlignmentType.LEFT,
-                  children: [new TextRun({ text: value, size: 19, color: '0F172A' })],
+                  alignment: isNum ? AlignmentType.RIGHT : getDocxAlignment(rowLine.align),
+                  children: [
+                    new TextRun({
+                      text: cellVal,
+                      size: sizePt,
+                      bold: Boolean(rowLine.bold),
+                      color: '0F172A',
+                      font: fontFace,
+                    }),
+                  ],
                 }),
               ],
             });
           }),
         })
-      );
-    });
+    );
 
     children.push(
       new Table({
@@ -663,83 +530,13 @@ function createDocxSectionsForDocument(
         rows,
       })
     );
-  }
-
-  // Repeated Words Breakdown Table
-  if (stats.repeatedWords.length > 0) {
-    children.push(
-      new Paragraph({
-        text: `Repeated Words Count (${stats.totalWords} Total Words)`,
-        heading: HeadingLevel.HEADING_2,
-        spacing: { before: 240, after: 100 },
-      })
-    );
-    const border = createStyledBorder('D97706');
-    const freqRows: TableRow[] = [
-      new TableRow({
-        tableHeader: true,
-        children: ['Word', 'Times Repeated'].map(
-          (heading, i) =>
-            new TableCell({
-              width: { size: i === 0 ? 72 : 28, type: WidthType.PERCENTAGE },
-              shading: { type: ShadingType.CLEAR, color: 'auto', fill: 'B45309' },
-              margins: { top: 75, bottom: 75, left: 100, right: 100 },
-              borders: { top: border, bottom: border, left: border, right: border },
-              children: [
-                new Paragraph({
-                  alignment: i === 1 ? AlignmentType.RIGHT : AlignmentType.LEFT,
-                  children: [new TextRun({ text: heading, bold: true, size: 19, color: 'FFFFFF' })],
-                }),
-              ],
-            })
-        ),
-      }),
-      ...stats.repeatedWords.map(
-        (item, idx) =>
-          new TableRow({
-            children: [
-              new TableCell({
-                width: { size: 72, type: WidthType.PERCENTAGE },
-                shading:
-                  idx % 2 === 1
-                    ? { type: ShadingType.CLEAR, color: 'auto', fill: 'FFFBEB' }
-                    : undefined,
-                margins: { top: 60, bottom: 60, left: 100, right: 100 },
-                borders: { top: border, bottom: border, left: border, right: border },
-                children: [new Paragraph({ children: [new TextRun({ text: item.word, size: 19 })] })],
-              }),
-              new TableCell({
-                width: { size: 28, type: WidthType.PERCENTAGE },
-                shading:
-                  idx % 2 === 1
-                    ? { type: ShadingType.CLEAR, color: 'auto', fill: 'FFFBEB' }
-                    : undefined,
-                margins: { top: 60, bottom: 60, left: 100, right: 100 },
-                borders: { top: border, bottom: border, left: border, right: border },
-                children: [
-                  new Paragraph({
-                    alignment: AlignmentType.RIGHT,
-                    children: [new TextRun({ text: String(item.count), bold: true, size: 19 })],
-                  }),
-                ],
-              }),
-            ],
-          })
-      ),
-    ];
-
-    children.push(
-      new Table({
-        width: { size: 100, type: WidthType.PERCENTAGE },
-        rows: freqRows,
-      })
-    );
+    children.push(new Paragraph({ spacing: { after: 80 } }));
   }
 
   return children;
 }
 
-function createA4SectionProperties(title: string) {
+function createA4SectionProperties() {
   return {
     properties: {
       page: {
@@ -755,49 +552,18 @@ function createA4SectionProperties(title: string) {
         },
       },
     },
-    headers: {
-      default: new Header({
-        children: [
-          new Paragraph({
-            alignment: AlignmentType.RIGHT,
-            children: [
-              new TextRun({
-                text: `${title}  ·  Handwriting Converter (A4)`,
-                size: 16,
-                color: '64748B',
-              }),
-            ],
-          }),
-        ],
-      }),
-    },
-    footers: {
-      default: new Footer({
-        children: [
-          new Paragraph({
-            alignment: AlignmentType.CENTER,
-            children: [
-              new TextRun({ text: 'Page ', size: 16, color: '64748B' }),
-              new TextRun({ children: [PageNumber.CURRENT], size: 16, color: '64748B' }),
-              new TextRun({ text: ' of ', size: 16, color: '64748B' }),
-              new TextRun({ children: [PageNumber.TOTAL_PAGES], size: 16, color: '64748B' }),
-            ],
-          }),
-        ],
-      }),
-    },
   };
 }
 
 export async function buildWordBlob(
   content: ExtractedContent,
-  fileName: string
+  _fileName?: string
 ): Promise<Blob> {
   const doc = new DocxDocument({
     sections: [
       {
-        ...createA4SectionProperties(content.title),
-        children: createDocxSectionsForDocument(content, fileName),
+        ...createA4SectionProperties(),
+        children: createDocxSectionsForDocument(content),
       },
     ],
   });
@@ -811,12 +577,12 @@ export async function buildCombinedWordBlob(docs: ScannedDocument[]): Promise<Bl
     if (idx > 0) {
       children.push(new Paragraph({ children: [new PageBreak()] }));
     }
-    children.push(...createDocxSectionsForDocument(doc.data, doc.fileName));
+    children.push(...createDocxSectionsForDocument(doc.data));
   });
   const combined = new DocxDocument({
     sections: [
       {
-        ...createA4SectionProperties('Handwriting Converter'),
+        ...createA4SectionProperties(),
         children,
       },
     ],

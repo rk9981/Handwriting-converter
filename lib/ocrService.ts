@@ -122,9 +122,40 @@ const EXTRACTION_SCHEMA = {
     },
     lines: {
       type: 'array',
-      items: { type: 'string' },
+      items: {
+        type: 'object',
+        properties: {
+          text: {
+            type: 'string',
+            description:
+              'EXACT verbatim text of this handwritten line from left to right. Keep EVERY spelling, Hindi matra, comma (,), period (.), danda (।), and repeated word. NEVER skip, merge, or deduplicate.',
+          },
+          cells: {
+            type: 'array',
+            items: { type: 'string' },
+            description:
+              'If this line visually has separate columns (separated by large horizontal gaps, vertical lines, or aligned tabular spacing), split into those exact column values verbatim. Do NOT split normal sentences at commas. For a single-column line, return [text].',
+          },
+          size: {
+            type: 'string',
+            enum: ['xlarge', 'large', 'normal', 'small'],
+            description:
+              'Relative written font size compared to body text on the page: xlarge = big main title, large = section heading, normal = regular body text, small = tiny/caption text.',
+          },
+          bold: {
+            type: 'boolean',
+            description: 'true if written thicker, heavier, underlined, or clearly a heading.',
+          },
+          align: {
+            type: 'string',
+            enum: ['left', 'center', 'right'],
+            description: 'Visual alignment of this line on the page.',
+          },
+        },
+        required: ['text', 'cells', 'size', 'bold', 'align'],
+      },
       description:
-        'EVERY handwritten line from top to bottom as exact verbatim strings. Preserve EVERY spelling, Hindi matra, comma (,), period (.), danda (।), colon, semicolon, and EVERY repeated word in full. NEVER skip, merge, or deduplicate.',
+        'EVERY handwritten line from top to bottom with exact verbatim text, column-wise cells, relative size, bold weight, and alignment.',
     },
     tables: {
       type: 'array',
@@ -159,24 +190,87 @@ function sanitizeFastPayload(parsed: Record<string, unknown>) {
     ? (String(parsed.documentType) as 'table' | 'document' | 'mixed' | 'ledger')
     : 'mixed';
 
-  const rawLineList = Array.isArray(parsed.lines)
-    ? parsed.lines.map((l) => String(l ?? '').trim()).filter(Boolean)
-    : [];
+  const validSizes = new Set(['xlarge', 'large', 'normal', 'small']);
+  const validAligns = new Set(['left', 'center', 'right']);
+
+  const parsedEntries: Array<{
+    text: string;
+    cells: string[];
+    size: 'xlarge' | 'large' | 'normal' | 'small';
+    bold: boolean;
+    align: 'left' | 'center' | 'right';
+  }> = [];
+
+  if (Array.isArray(parsed.lines)) {
+    for (const item of parsed.lines) {
+      if (typeof item === 'string') {
+        const text = item.trim();
+        if (!text) continue;
+        parsedEntries.push({
+          text,
+          cells: [text],
+          size: 'normal',
+          bold: false,
+          align: 'left',
+        });
+      } else if (item && typeof item === 'object') {
+        const obj = item as Record<string, unknown>;
+        const rawCells = Array.isArray(obj.cells)
+          ? obj.cells.map((c) => String(c ?? '').trim())
+          : [];
+        const nonEmptyCells = rawCells.filter(Boolean);
+        const rawText = typeof obj.text === 'string' ? obj.text.trim() : '';
+        const text = rawText || nonEmptyCells.join(' ');
+        if (!text) continue;
+
+        const cells =
+          nonEmptyCells.length > 1 ? rawCells : [text];
+        const sizeStr = String(obj.size ?? 'normal');
+        const alignStr = String(obj.align ?? 'left');
+
+        parsedEntries.push({
+          text,
+          cells,
+          size: (validSizes.has(sizeStr) ? sizeStr : 'normal') as
+            | 'xlarge'
+            | 'large'
+            | 'normal'
+            | 'small',
+          bold: Boolean(obj.bold),
+          align: (validAligns.has(alignStr) ? alignStr : 'left') as
+            | 'left'
+            | 'center'
+            | 'right',
+        });
+      }
+    }
+  }
 
   const fallbackRaw = typeof parsed.rawText === 'string' ? parsed.rawText.trim() : '';
-  const finalLines =
-    rawLineList.length > 0
-      ? rawLineList
-      : fallbackRaw
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .filter(Boolean);
+  if (parsedEntries.length === 0 && fallbackRaw) {
+    for (const l of fallbackRaw.split(/\r?\n/)) {
+      const text = l.trim();
+      if (!text) continue;
+      parsedEntries.push({
+        text,
+        cells: [text],
+        size: 'normal',
+        bold: false,
+        align: 'left',
+      });
+    }
+  }
 
-  const lineByLine = finalLines.map((text, idx) => ({
+  const finalLines = parsedEntries.map((e) => e.text);
+  const lineByLine = parsedEntries.map((entry, idx) => ({
     lineNumber: idx + 1,
-    text,
-    wordCount: countWordsUnicode(text),
-    commaCount: countCommas(text),
+    text: entry.text,
+    wordCount: countWordsUnicode(entry.text),
+    commaCount: countCommas(entry.text),
+    cells: entry.cells,
+    size: entry.size,
+    bold: entry.bold,
+    align: entry.align,
   }));
 
   const rawText = finalLines.join('\n');
@@ -446,7 +540,8 @@ function formatApiError(err: unknown): { status: number; message: string; code?:
     return {
       status: 503,
       code: 'MISSING_API_KEY',
-      message: 'Server key is not configured. Switching to built-in browser reader.',
+      message:
+        'Please set GEMINI_API_KEY in Netlify → Site configuration → Environment variables, then redeploy.',
     };
   }
   if (
@@ -458,7 +553,7 @@ function formatApiError(err: unknown): { status: number; message: string; code?:
     return {
       status: 403,
       code: 'INVALID_API_KEY',
-      message: 'Server key could not be verified. Using built-in browser reader instead.',
+      message: 'GEMINI_API_KEY is invalid. Please check your key in environment settings and redeploy.',
     };
   }
   if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
@@ -499,7 +594,7 @@ async function runWithRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T>
 async function callStructuredOcr(
   ai: GoogleGenAI,
   model: string,
-  thinkingLevel: 'minimal' | 'low',
+  thinkingLevel: 'minimal' | 'low' | 'medium',
   systemInstruction: string,
   mediaBlock:
     | { type: 'document'; mime_type: string; data: string }
@@ -513,7 +608,7 @@ async function callStructuredOcr(
         mediaBlock,
         {
           type: 'text',
-          text: 'Read every line verbatim keeping every spelling, comma, and repeated word.',
+          text: 'Carefully read EVERY single handwritten line top-to-bottom. Keep EVERY exact spelling, Hindi matra, comma (,), period (.), danda (।), number, and repeated word verbatim. Do not skip, merge, paraphrase, or invent any word.',
         },
       ],
       generation_config: {
@@ -567,7 +662,7 @@ async function callPlainTextOcr(
           },
         ],
         generation_config: {
-          thinking_level: 'minimal',
+          thinking_level: 'low',
         },
         store: false,
       }),
@@ -625,16 +720,18 @@ export async function handleOcrRequest(
       : { type: 'image' as const, mime_type: mimeType, data: standardBase64 };
 
     const systemInstruction = [
-      'Transcribe handwritten text verbatim into JSON fast and accurately.',
-      'Rules: Read every line top-to-bottom. Keep exact spelling, matras, commas (,), periods (.), dandas (।), and punctuation. Write repeated words EVERY time they appear — never skip, shorten, or deduplicate.',
+      'You are an expert forensic handwriting OCR transcriber for English, Hindi (Devanagari), Hinglish, numbers, bills, and tables.',
+      'Read EVERY handwritten line from top to bottom with MAXIMUM accuracy and preserve its exact line-wise, column-wise, and visual size layout.',
+      'STRICT VERBATIM RULES: (1) Preserve exact spelling of every word — never autocorrect or change names, numbers, or codes. (2) For Hindi/Devanagari, preserve every matra (ा, ि, ी, ु, ू, े, ै, ो, ौ, ं, ँ, ्), halant, and danda (।) — never transliterate into English. (3) Keep every comma (,), period (.), colon (:), hyphen (-), bracket, and rupee/number digit. (4) If any word is repeated 2, 3, or 100 times on a line or page, write that word EVERY SINGLE TIME — never skip, shorten, summarize, or deduplicate. (5) Do not invent extra words or drop partial lines.',
+      'LAYOUT RULES: For each line, populate `cells` with separate column values ONLY when the photo visually places items in distinct aligned columns (large gaps or vertical borders) — NEVER split normal sentences at commas. Match relative `size` (xlarge/large/normal/small), `bold`, and `align` (left/center/right) faithfully to the photo.',
       buildLanguageInstruction(body.languageHint),
       buildModeInstruction(body.mode),
     ].join(' ');
 
-    const primaryThinking: 'minimal' | 'low' = body.highAccuracy ? 'low' : 'minimal';
+    const primaryThinking = 'medium' as const;
     let lastErr: unknown = null;
 
-    // Step 1: Fast structured JSON on gemini-3.5-flash-lite (~1.8–3s)
+    // Step 1: High-accuracy structured JSON on gemini-3.5-flash-lite with medium thinking (~2s, exact)
     try {
       const result = await callStructuredOcr(
         ai,
@@ -651,7 +748,7 @@ export async function handleOcrRequest(
       lastErr = err;
     }
 
-    // Step 2: Plain-text verbatim fallback on gemini-3.5-flash-lite (never fails on JSON schema quirks)
+    // Step 2: Plain-text verbatim fallback on gemini-3.5-flash-lite
     try {
       const plainResult = await callPlainTextOcr(
         ai,
@@ -667,12 +764,12 @@ export async function handleOcrRequest(
       lastErr = err;
     }
 
-    // Step 3: Alternate model fallback (gemini-helium, minimal thinking)
+    // Step 3: Alternate model fallback (gemini-helium)
     try {
       const altResult = await callStructuredOcr(
         ai,
         FALLBACK_MODEL_NAME,
-        'minimal',
+        'low',
         systemInstruction,
         mediaBlock
       );
