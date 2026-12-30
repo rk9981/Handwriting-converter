@@ -29,6 +29,7 @@ import { getCopy } from './i18n';
 import {
   createThumbnailDataUrl,
   formatBytes,
+  inferImageMimeType,
   makeId,
   readFileAsDataUrl,
   rotateImageDataUrl,
@@ -107,7 +108,7 @@ export default function App() {
 
   const [languageHint, setLanguageHint] = useState<DocumentLanguageHint>('auto');
   const [extractionMode, setExtractionMode] = useState<ExtractionMode>('auto');
-  const [preferredOutput, setPreferredOutput] = useState<PreferredOutput>('excel');
+  const [preferredOutput, setPreferredOutput] = useState<PreferredOutput>('both');
   const [highAccuracy, setHighAccuracy] = useState<boolean>(false);
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [cameraOpen, setCameraOpen] = useState<boolean>(false);
@@ -210,36 +211,63 @@ export default function App() {
       );
 
       try {
-        const processed = await rotateImageDataUrl(
-          doc.previewDataUrl,
-          doc.mimeType,
-          targetRotation,
-          targetContrast,
-          1600
-        );
+        const executeAttempt = async (maxDim: number, quality: number) => {
+          const processed = await rotateImageDataUrl(
+            doc.previewDataUrl!,
+            doc.mimeType,
+            targetRotation,
+            targetContrast,
+            maxDim,
+            quality
+          );
 
-        const response = await fetch('/api/ocr', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            dataBase64: processed.dataUrl,
-            mimeType: processed.mimeType,
-            languageHint: targetLang,
-            mode: targetMode,
-            highAccuracy: targetAccuracy,
-          }),
-        });
+          const response = await fetch('/api/ocr', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              dataBase64: processed.dataUrl,
+              mimeType: processed.mimeType,
+              languageHint: targetLang,
+              mode: targetMode,
+              highAccuracy: targetAccuracy,
+            }),
+          });
 
-        const payload = (await response.json().catch(() => ({}))) as {
-          result?: ExtractedContent;
-          error?: string;
+          const contentType = response.headers.get('content-type') || '';
+          const rawBody = await response.text();
+          if (!contentType.includes('application/json')) {
+            const err = new Error(
+              'API endpoint did not return JSON. On Netlify, verify netlify.toml and set GEMINI_API_KEY in Site configuration > Environment variables.'
+            );
+            (err as Error & { status?: number }).status = response.status;
+            throw err;
+          }
+          const payload = JSON.parse(rawBody) as {
+            result?: ExtractedContent;
+            error?: string;
+          };
+
+          if (!response.ok || !payload.result) {
+            const err = new Error(payload.error || 'Could not finish reading this page. Please try again.');
+            (err as Error & { status?: number }).status = response.status;
+            throw err;
+          }
+          return payload.result;
         };
 
-        if (!response.ok || !payload.result) {
-          throw new Error(payload.error || 'Could not read handwriting from this page.');
+        let result: ExtractedContent;
+        try {
+          result = await executeAttempt(1600, 0.84);
+        } catch (firstErr) {
+          const status = (firstErr as Error & { status?: number })?.status;
+          const isPermanent = status === 400 || status === 401 || status === 403 || status === 404;
+          if (isPermanent) {
+            throw firstErr;
+          }
+          // Automatic retry with slightly smaller crisp JPEG for flaky networks or serverless timeouts
+          await new Promise((r) => setTimeout(r, 450));
+          result = await executeAttempt(1280, 0.78);
         }
-
-        const result = payload.result;
         const updatedDoc: ScannedDocument = {
           ...doc,
           status: 'done',
@@ -344,7 +372,7 @@ export default function App() {
       const entries = await Promise.all(
         Array.from(fileList).map(async (file) => ({
           fileName: file.name,
-          mimeType: file.type || 'image/jpeg',
+          mimeType: inferImageMimeType(file.name, file.type),
           sizeBytes: file.size,
           dataUrl: await readFileAsDataUrl(file),
         }))
@@ -472,7 +500,14 @@ export default function App() {
           instruction: refineInput.trim(),
         }),
       });
-      const payload = (await response.json().catch(() => ({}))) as {
+      const contentType = response.headers.get('content-type') || '';
+      const rawBody = await response.text();
+      if (!contentType.includes('application/json')) {
+        throw new Error(
+          'API endpoint did not return JSON. On Netlify, verify netlify.toml and GEMINI_API_KEY.'
+        );
+      }
+      const payload = JSON.parse(rawBody) as {
         result?: ExtractedContent;
         error?: string;
       };
@@ -1161,10 +1196,9 @@ export default function App() {
                               </div>
                             </div>
 
-                            {/* Medium-Sized Solid Colored Excel & Word Folder Display Cards */}
-                            <div className="grid gap-3 sm:grid-cols-2">
-                              {(activeOutputChoice === 'excel' ||
-                                activeOutputChoice === 'both') && (
+                            {/* Medium-Sized Solid Colored Excel & Word Folder Cards (Compulsory Display) */}
+                            <div className="space-y-3">
+                              <div className="grid gap-3 sm:grid-cols-2">
                                 <div className="flex min-h-[132px] flex-col justify-between rounded-sm bg-block-emerald p-4 text-white shadow-sm">
                                   <div className="flex items-start gap-3">
                                     <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-sm bg-white/20">
@@ -1199,10 +1233,7 @@ export default function App() {
                                     </button>
                                   </div>
                                 </div>
-                              )}
 
-                              {(activeOutputChoice === 'word' ||
-                                activeOutputChoice === 'both') && (
                                 <div className="flex min-h-[132px] flex-col justify-between rounded-sm bg-block-blue p-4 text-white shadow-sm">
                                   <div className="flex items-start gap-3">
                                     <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-sm bg-white/20">
@@ -1239,37 +1270,30 @@ export default function App() {
                                     </button>
                                   </div>
                                 </div>
-                              )}
+                              </div>
 
-                              {activeOutputChoice !== 'both' && (
-                                <div className="flex min-h-[132px] flex-col justify-between rounded-sm bg-block-plum p-4 text-white shadow-sm">
-                                  <div className="flex items-start gap-3">
-                                    <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-sm bg-white/20">
-                                      <FolderDown className="h-6 w-6 text-white" />
-                                    </div>
-                                    <div className="min-w-0">
-                                      <p className="text-[11px] font-semibold uppercase tracking-wide text-white/85">
-                                        {copy.zipFolderLabel}
-                                      </p>
-                                      <p className="truncate font-display text-sm font-bold text-white">
-                                        {sanitizeFileName(activeDoc.data.title)}_A4.zip
-                                      </p>
-                                      <p className="mt-0.5 text-[11px] text-white/90">
-                                        {copy.a4Label}
-                                      </p>
-                                    </div>
+                              <div className="flex flex-wrap items-center justify-between gap-3 rounded-sm bg-block-plum px-4 py-3 text-white shadow-sm">
+                                <div className="flex min-w-0 items-center gap-3">
+                                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-sm bg-white/20">
+                                    <FolderDown className="h-5 w-5 text-white" />
                                   </div>
-                                  <div className="mt-3 flex items-center gap-2">
-                                    <button
-                                      type="button"
-                                      onClick={() => setFolderModalOpen(true)}
-                                      className="flex-1 rounded-xs bg-white px-3 py-2 text-xs font-bold text-block-plum hover:bg-violet-50 whitespace-nowrap"
-                                    >
-                                      {copy.downloadFolder}
-                                    </button>
+                                  <div className="min-w-0">
+                                    <p className="truncate font-display text-sm font-bold text-white">
+                                      {sanitizeFileName(activeDoc.data.title)}_A4.zip
+                                    </p>
+                                    <p className="text-[11px] text-white/90">
+                                      {copy.zipFolderLabel} · {copy.a4Label}
+                                    </p>
                                   </div>
                                 </div>
-                              )}
+                                <button
+                                  type="button"
+                                  onClick={() => setFolderModalOpen(true)}
+                                  className="rounded-xs bg-white px-4 py-2 text-xs font-bold text-block-plum hover:bg-violet-50 whitespace-nowrap"
+                                >
+                                  {copy.downloadFolder}
+                                </button>
+                              </div>
                             </div>
 
                             {/* Output Title & Format Switch Block */}
@@ -1386,6 +1410,7 @@ export default function App() {
                                 <SpreadsheetEditor
                                   title={activeDoc.data.title}
                                   detectedLanguage={activeDoc.data.detectedLanguage}
+                                  rawText={getEffectiveText(activeDoc.data)}
                                   tables={activeDoc.data.tables}
                                   locale={locale}
                                   onChange={(tables) =>

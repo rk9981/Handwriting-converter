@@ -40,9 +40,34 @@ export async function fetchUrlAsDataUrl(
   };
 }
 
+export function inferImageMimeType(fileName: string, rawType?: string): string {
+  const normalized = (rawType || '').trim().toLowerCase();
+  if (normalized === 'image/jpg' || normalized === 'image/pjpeg' || normalized === 'image/jfif') {
+    return 'image/jpeg';
+  }
+  if (normalized === 'image/x-png') return 'image/png';
+  if (normalized === 'image/x-webp') return 'image/webp';
+  if (
+    normalized === 'image/jpeg' ||
+    normalized === 'image/png' ||
+    normalized === 'image/webp' ||
+    normalized === 'application/pdf'
+  ) {
+    return normalized;
+  }
+
+  const ext = fileName.trim().toLowerCase().split('.').pop() || '';
+  if (ext === 'jpg' || ext === 'jpeg' || ext === 'jfif') return 'image/jpeg';
+  if (ext === 'png') return 'image/png';
+  if (ext === 'webp') return 'image/webp';
+  if (ext === 'pdf') return 'application/pdf';
+  return normalized || 'image/jpeg';
+}
+
 /**
  * Prepares an image for blazing-fast, crisp OCR:
  * - Downscales oversized camera photos (>1600px) so upload & vision processing stay super fast
+ * - Compresses heavy PNGs/large JPEGs to crisp JPEG so requests always fit inside Netlify's 6 MB limit
  * - Applies optional rotation & high contrast in a single pass
  */
 export function rotateImageDataUrl(
@@ -50,51 +75,64 @@ export function rotateImageDataUrl(
   mimeType: string,
   rotationDeg: number,
   highContrast = false,
-  maxDimension = 1600
+  maxDimension = 1600,
+  quality = 0.84
 ): Promise<{ dataUrl: string; mimeType: string }> {
   const normalized = ((rotationDeg % 360) + 360) % 360;
-  if (!mimeType.startsWith('image/')) {
-    return Promise.resolve({ dataUrl, mimeType });
+  const safeMime = mimeType.toLowerCase();
+  if (!safeMime.startsWith('image/')) {
+    return Promise.resolve({ dataUrl, mimeType: safeMime });
   }
 
   return new Promise((resolve) => {
     const img = new Image();
     img.onload = () => {
+      const tooHeavyForServerless =
+        dataUrl.length > 2_400_000 || (safeMime === 'image/png' && dataUrl.length > 1_200_000);
       const needsResize = img.naturalWidth > maxDimension || img.naturalHeight > maxDimension;
-      if (normalized === 0 && !highContrast && !needsResize) {
-        resolve({ dataUrl, mimeType });
+      if (normalized === 0 && !highContrast && !needsResize && !tooHeavyForServerless) {
+        resolve({ dataUrl, mimeType: safeMime === 'image/jpg' ? 'image/jpeg' : safeMime });
         return;
       }
 
-      const scale = needsResize
-        ? maxDimension / Math.max(img.naturalWidth, img.naturalHeight)
-        : 1;
-      const drawW = Math.max(1, Math.round(img.naturalWidth * scale));
-      const drawH = Math.max(1, Math.round(img.naturalHeight * scale));
+      const renderAt = (targetMax: number, targetQuality: number): string => {
+        const scale =
+          img.naturalWidth > targetMax || img.naturalHeight > targetMax
+            ? targetMax / Math.max(img.naturalWidth, img.naturalHeight)
+            : 1;
+        const drawW = Math.max(1, Math.round(img.naturalWidth * scale));
+        const drawH = Math.max(1, Math.round(img.naturalHeight * scale));
 
-      const swap = normalized === 90 || normalized === 270;
-      const canvas = document.createElement('canvas');
-      canvas.width = swap ? drawH : drawW;
-      canvas.height = swap ? drawW : drawH;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        resolve({ dataUrl, mimeType });
-        return;
+        const swap = normalized === 90 || normalized === 270;
+        const canvas = document.createElement('canvas');
+        canvas.width = swap ? drawH : drawW;
+        canvas.height = swap ? drawW : drawH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return dataUrl;
+
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        if (highContrast) {
+          ctx.filter = 'contrast(1.32) brightness(1.04)';
+        }
+        ctx.translate(canvas.width / 2, canvas.height / 2);
+        ctx.rotate((normalized * Math.PI) / 180);
+        ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+        return canvas.toDataURL('image/jpeg', targetQuality);
+      };
+
+      let encoded = renderAt(maxDimension, quality);
+      // Guarantee payload stays safely below Netlify's 6 MB synchronous request cap
+      if (encoded.length > 3_800_000) {
+        encoded = renderAt(Math.min(maxDimension, 1280), 0.76);
       }
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      if (highContrast) {
-        ctx.filter = 'contrast(1.32) brightness(1.04)';
-      }
-      ctx.translate(canvas.width / 2, canvas.height / 2);
-      ctx.rotate((normalized * Math.PI) / 180);
-      ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+
       resolve({
-        dataUrl: canvas.toDataURL('image/jpeg', 0.85),
+        dataUrl: encoded,
         mimeType: 'image/jpeg',
       });
     };
-    img.onerror = () => resolve({ dataUrl, mimeType });
+    img.onerror = () => resolve({ dataUrl, mimeType: safeMime });
     img.src = dataUrl;
   });
 }
