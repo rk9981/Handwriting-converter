@@ -13,7 +13,7 @@ export const FALLBACK_MODEL_NAME = 'gemini-helium';
 
 export interface ServiceResult<T> {
   status: number;
-  body: T | { error: string };
+  body: T | { error: string; code?: string };
 }
 
 export interface OcrRequestBody {
@@ -29,12 +29,30 @@ export interface RefineRequestBody {
   instruction?: string;
 }
 
+export function resolveGeminiApiKey(): string {
+  const netlifyEnv = (
+    globalThis as { Netlify?: { env?: { get?: (key: string) => string | undefined } } }
+  ).Netlify?.env;
+
+  const candidates = [
+    process.env.GEMINI_API_KEY,
+    netlifyEnv?.get?.('GEMINI_API_KEY'),
+    process.env.GOOGLE_API_KEY,
+    netlifyEnv?.get?.('GOOGLE_API_KEY'),
+  ];
+
+  for (const val of candidates) {
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+  }
+  return '';
+}
+
 function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const apiKey = resolveGeminiApiKey();
   if (!apiKey) {
-    throw new Error(
-      'GEMINI_API_KEY is not configured. Please add GEMINI_API_KEY in your environment variables / Secrets panel.'
-    );
+    throw new Error('MISSING_GEMINI_API_KEY');
   }
   return new GoogleGenAI({
     apiKey,
@@ -388,6 +406,7 @@ function buildModeInstruction(mode?: string): string {
 function isAuthOrQuotaError(err: unknown): boolean {
   const lower = (err instanceof Error ? err.message : '').toLowerCase();
   return (
+    lower.includes('missing_gemini_api_key') ||
     lower.includes('api_key_invalid') ||
     lower.includes('permission_denied') ||
     lower.includes('gemini_api_key is not configured') ||
@@ -416,15 +435,18 @@ function isRetryableError(err: unknown): boolean {
   );
 }
 
-function formatApiError(err: unknown): { status: number; message: string } {
+function formatApiError(err: unknown): { status: number; message: string; code?: string } {
   const message = err instanceof Error ? err.message : 'Unexpected server error.';
   const lower = message.toLowerCase();
 
-  if (lower.includes('gemini_api_key is not configured')) {
+  if (
+    lower.includes('missing_gemini_api_key') ||
+    lower.includes('gemini_api_key is not configured')
+  ) {
     return {
-      status: 500,
-      message:
-        'GEMINI_API_KEY is missing. Please add GEMINI_API_KEY in your Netlify Environment Variables (or Settings > Secrets).',
+      status: 503,
+      code: 'MISSING_API_KEY',
+      message: 'Server key is not configured. Switching to built-in browser reader.',
     };
   }
   if (
@@ -435,12 +457,14 @@ function formatApiError(err: unknown): { status: number; message: string } {
   ) {
     return {
       status: 403,
-      message: 'API key issue detected. Please check GEMINI_API_KEY in your environment settings.',
+      code: 'INVALID_API_KEY',
+      message: 'Server key could not be verified. Using built-in browser reader instead.',
     };
   }
   if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
     return {
       status: 429,
+      code: 'RATE_LIMIT',
       message: 'Too many requests right now. Please wait a few seconds and try again.',
     };
   }
@@ -452,7 +476,7 @@ function formatApiError(err: unknown): { status: number; message: string } {
   }
   return {
     status: 500,
-    message: `Reading took longer than expected (${message.slice(0, 120)}). Please click Re-read or upload a clearer photo.`,
+    message: 'Reading took longer than expected. Please click Re-read or upload a clearer photo.',
   };
 }
 
@@ -695,7 +719,10 @@ export async function handleOcrRequest(
     };
   } catch (err) {
     const formatted = formatApiError(err);
-    return { status: formatted.status, body: { error: formatted.message } };
+    return {
+      status: formatted.status,
+      body: { error: formatted.message, code: formatted.code },
+    };
   }
 }
 

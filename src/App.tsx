@@ -41,6 +41,7 @@ import {
   countWordsInLine,
   tokenizeExactWithPunctuation,
 } from './utils/wordCount';
+import { runBrowserOcrFallback } from './utils/browserOcr';
 import { downloadExcel, downloadWord } from './utils/exporters';
 import { SpreadsheetEditor } from './components/SpreadsheetEditor';
 import { WordDocumentEditor } from './components/WordDocumentEditor';
@@ -236,20 +237,23 @@ export default function App() {
           const contentType = response.headers.get('content-type') || '';
           const rawBody = await response.text();
           if (!contentType.includes('application/json')) {
-            const err = new Error(
-              'API endpoint did not return JSON. On Netlify, verify netlify.toml and set GEMINI_API_KEY in Site configuration > Environment variables.'
-            );
-            (err as Error & { status?: number }).status = response.status;
+            const err = new Error('SERVER_UNAVAILABLE');
+            (err as Error & { status?: number; code?: string }).status = response.status;
+            (err as Error & { status?: number; code?: string }).code = 'SERVER_UNAVAILABLE';
             throw err;
           }
           const payload = JSON.parse(rawBody) as {
             result?: ExtractedContent;
             error?: string;
+            code?: string;
           };
 
           if (!response.ok || !payload.result) {
-            const err = new Error(payload.error || 'Could not finish reading this page. Please try again.');
-            (err as Error & { status?: number }).status = response.status;
+            const err = new Error(
+              payload.error || 'Could not finish reading this page. Please try again.'
+            );
+            (err as Error & { status?: number; code?: string }).status = response.status;
+            (err as Error & { status?: number; code?: string }).code = payload.code;
             throw err;
           }
           return payload.result;
@@ -259,14 +263,54 @@ export default function App() {
         try {
           result = await executeAttempt(1600, 0.84);
         } catch (firstErr) {
-          const status = (firstErr as Error & { status?: number })?.status;
-          const isPermanent = status === 400 || status === 401 || status === 403 || status === 404;
-          if (isPermanent) {
-            throw firstErr;
+          const typedErr = firstErr as Error & { status?: number; code?: string };
+          const status = typedErr?.status;
+          const code = typedErr?.code;
+          const needsBrowserFallback =
+            code === 'MISSING_API_KEY' ||
+            code === 'INVALID_API_KEY' ||
+            code === 'SERVER_UNAVAILABLE' ||
+            status === 404;
+
+          if (needsBrowserFallback) {
+            const processedForLocal = await rotateImageDataUrl(
+              doc.previewDataUrl!,
+              doc.mimeType,
+              targetRotation,
+              targetContrast,
+              1600,
+              0.88
+            );
+            result = await runBrowserOcrFallback(
+              processedForLocal.dataUrl,
+              processedForLocal.mimeType,
+              targetLang
+            );
+          } else {
+            const isPermanent = status === 400 || status === 401 || status === 403;
+            if (isPermanent) {
+              throw firstErr;
+            }
+            // Automatic retry with slightly smaller crisp JPEG for flaky networks or serverless timeouts
+            await new Promise((r) => setTimeout(r, 450));
+            try {
+              result = await executeAttempt(1280, 0.78);
+            } catch {
+              const processedForLocal = await rotateImageDataUrl(
+                doc.previewDataUrl!,
+                doc.mimeType,
+                targetRotation,
+                targetContrast,
+                1600,
+                0.88
+              );
+              result = await runBrowserOcrFallback(
+                processedForLocal.dataUrl,
+                processedForLocal.mimeType,
+                targetLang
+              );
+            }
           }
-          // Automatic retry with slightly smaller crisp JPEG for flaky networks or serverless timeouts
-          await new Promise((r) => setTimeout(r, 450));
-          result = await executeAttempt(1280, 0.78);
         }
         const updatedDoc: ScannedDocument = {
           ...doc,
@@ -503,9 +547,7 @@ export default function App() {
       const contentType = response.headers.get('content-type') || '';
       const rawBody = await response.text();
       if (!contentType.includes('application/json')) {
-        throw new Error(
-          'API endpoint did not return JSON. On Netlify, verify netlify.toml and GEMINI_API_KEY.'
-        );
+        throw new Error('Automatic cleanup is unavailable on this deployment. You can edit the text directly below.');
       }
       const payload = JSON.parse(rawBody) as {
         result?: ExtractedContent;
