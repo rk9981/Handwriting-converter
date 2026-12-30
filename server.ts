@@ -18,7 +18,8 @@ const ALLOWED_MIME_TYPES = new Set([
 ]);
 
 const MAX_BASE64_LENGTH = 16_000_000; // ~12MB binary limit
-const MODEL_NAME = 'gemini-helium';
+const FAST_MODEL_NAME = 'gemini-3.5-flash-lite';
+const ACCURATE_MODEL_NAME = 'gemini-helium';
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -40,212 +41,143 @@ function countWordsUnicode(text: string): number {
   return matches ? matches.length : 0;
 }
 
-const EXTRACTION_SCHEMA = {
+function countCommas(text: string): number {
+  if (!text) return 0;
+  const matches = text.match(/[,،]/g);
+  return matches ? matches.length : 0;
+}
+
+/**
+ * Lean single-pass OCR schema so the model writes every handwritten line
+ * ONCE instead of duplicating it across 3 fields. Server derives lineByLine,
+ * rawText, paragraphs, and exact word/comma counts in <1ms.
+ */
+const FAST_EXTRACTION_SCHEMA = {
   type: 'object',
   properties: {
     title: {
       type: 'string',
-      description:
-        'Short clean document title (2-6 words) suitable for an Excel or Word filename.',
+      description: 'Short 2-5 word title for filename.',
     },
     detectedLanguage: {
       type: 'string',
-      description:
-        'Detected script/language(s), e.g., English, Hindi (Devanagari), Hindi & English, Marathi, etc.',
+      description: 'Script/language(s), e.g., English, Hindi, Hindi & English.',
     },
     documentType: {
       type: 'string',
       enum: ['table', 'document', 'mixed', 'ledger'],
-      description: 'Primary structure of the handwritten page.',
     },
-    summary: {
-      type: 'string',
-      description: 'Concise one-sentence summary of the page content.',
-    },
-    confidenceNotes: {
+    lines: {
       type: 'array',
       items: { type: 'string' },
       description:
-        'List of any smudged, crossed-out, or uncertain words/digits the user should double-check. Empty array if everything is clearly legible.',
-    },
-    lineByLine: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          lineNumber: {
-            type: 'integer',
-            description: 'Sequential 1-based line number from top to bottom of the page.',
-          },
-          text: {
-            type: 'string',
-            description:
-              'EXACT verbatim text of this handwritten line. CRITICAL: If ANY word or number is repeated multiple times on this line, write EVERY single occurrence in full. Never skip, deduplicate, shorten, or replace repeated words with ditto marks, etc., or counts.',
-          },
-        },
-        required: ['lineNumber', 'text'],
-      },
-      description:
-        'MANDATORY complete top-to-bottom line-by-line transcription covering EVERY SINGLE handwritten line on the page without omitting even one word or repetition.',
-    },
-    paragraphs: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          heading: {
-            type: 'string',
-            description: 'Optional section heading if written on the page.',
-          },
-          text: {
-            type: 'string',
-            description:
-              'EXACT verbatim paragraph transcription preserving every single word and EVERY repeated word exactly as many times as it appears on the page.',
-          },
-          uncertain: {
-            type: 'boolean',
-            description: 'True only if this paragraph contains ambiguous or hard-to-read handwriting.',
-          },
-        },
-        required: ['text'],
-      },
-      description:
-        'Structured verbatim text blocks for Word (.docx) export. Must contain ALL words from lineByLine with ZERO omissions and ALL repetitions intact.',
+        'EVERY handwritten line from top to bottom as exact verbatim strings. Preserve EVERY spelling, Hindi matra, comma (,), period (.), danda (।), colon, semicolon, and EVERY repeated word in full. NEVER skip, merge, or deduplicate.',
     },
     tables: {
       type: 'array',
       items: {
         type: 'object',
         properties: {
-          sheetName: {
-            type: 'string',
-            description: 'Short Excel sheet tab name (max 28 characters, no / \\ ? * [ ] :).',
-          },
-          headers: {
-            type: 'array',
-            items: { type: 'string' },
-            description: 'Column headers for the table.',
-          },
+          sheetName: { type: 'string' },
+          headers: { type: 'array', items: { type: 'string' } },
           rows: {
             type: 'array',
-            items: {
-              type: 'array',
-              items: { type: 'string' },
-            },
-            description:
-              'ALL data rows faithfully extracted without dropping any duplicate or repeated row/word. If a row or word repeats 10 times on the page, emit it all 10 times.',
+            items: { type: 'array', items: { type: 'string' } },
           },
         },
         required: ['sheetName', 'headers', 'rows'],
       },
       description:
-        'Structured tabular data for Excel (.xlsx) and embedded Word tables. Preserve duplicate rows and repeated words exactly as written.',
+        'Only populate if the page contains structured rows/columns (tables, bills, ledgers). Empty array [] for plain notes/lists.',
     },
-    rawText: {
-      type: 'string',
-      description:
-        'Complete exact line-by-line verbatim text joining every line in lineByLine with newline characters. ZERO skipped words, ZERO collapsed repetitions.',
+    confidenceNotes: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Unclear/smudged words if any; empty array [] if legible.',
     },
   },
-  required: [
-    'title',
-    'detectedLanguage',
-    'documentType',
-    'summary',
-    'confidenceNotes',
-    'lineByLine',
-    'paragraphs',
-    'tables',
-    'rawText',
-  ],
+  required: ['title', 'detectedLanguage', 'documentType', 'lines', 'tables', 'confidenceNotes'],
 };
 
-function sanitizeExtractedPayload(parsed: Record<string, unknown>) {
+const REFINE_SCHEMA = {
+  type: 'object',
+  properties: {
+    title: { type: 'string' },
+    detectedLanguage: { type: 'string' },
+    documentType: {
+      type: 'string',
+      enum: ['table', 'document', 'mixed', 'ledger'],
+    },
+    lines: {
+      type: 'array',
+      items: { type: 'string' },
+    },
+    tables: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          sheetName: { type: 'string' },
+          headers: { type: 'array', items: { type: 'string' } },
+          rows: {
+            type: 'array',
+            items: { type: 'array', items: { type: 'string' } },
+          },
+        },
+        required: ['sheetName', 'headers', 'rows'],
+      },
+    },
+    confidenceNotes: {
+      type: 'array',
+      items: { type: 'string' },
+    },
+  },
+  required: ['title', 'detectedLanguage', 'documentType', 'lines', 'tables', 'confidenceNotes'],
+};
+
+function sanitizeFastPayload(parsed: Record<string, unknown>) {
   const safeDocType = ['table', 'document', 'mixed', 'ledger'].includes(
     String(parsed.documentType)
   )
     ? (String(parsed.documentType) as 'table' | 'document' | 'mixed' | 'ledger')
     : 'mixed';
 
-  const rawLines = Array.isArray(parsed.lineByLine) ? parsed.lineByLine : [];
-  let lineByLine = rawLines
-    .map((item, idx) => {
-      const l = (item ?? {}) as Record<string, unknown>;
-      const text = typeof l.text === 'string' ? l.text.trim() : String(l.text ?? '').trim();
-      return {
-        lineNumber: typeof l.lineNumber === 'number' && l.lineNumber > 0 ? Math.floor(l.lineNumber) : idx + 1,
-        text,
-        wordCount: countWordsUnicode(text),
-      };
-    })
-    .filter((l) => l.text.length > 0);
+  const rawLineList = Array.isArray(parsed.lines)
+    ? parsed.lines.map((l) => String(l ?? '').trim()).filter(Boolean)
+    : [];
 
-  const rawTextFromModel = typeof parsed.rawText === 'string' ? parsed.rawText.trim() : '';
+  // Fallback if refine or legacy payload provides rawText
+  const fallbackRaw = typeof parsed.rawText === 'string' ? parsed.rawText.trim() : '';
+  const finalLines =
+    rawLineList.length > 0
+      ? rawLineList
+      : fallbackRaw
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
 
-  if (lineByLine.length === 0 && rawTextFromModel) {
-    lineByLine = rawTextFromModel
-      .split(/\r?\n/)
-      .map((t) => t.trim())
-      .filter(Boolean)
-      .map((text, idx) => ({
-        lineNumber: idx + 1,
-        text,
-        wordCount: countWordsUnicode(text),
-      }));
-  }
-
-  // Always renumber sequentially so line numbers are clean and exact
-  lineByLine = lineByLine.map((l, idx) => ({
+  const lineByLine = finalLines.map((text, idx) => ({
     lineNumber: idx + 1,
-    text: l.text,
-    wordCount: countWordsUnicode(l.text),
+    text,
+    wordCount: countWordsUnicode(text),
+    commaCount: countCommas(text),
   }));
 
-  // Derive guaranteed complete rawText from lineByLine so not a single repeated word is dropped
-  const combinedFromLines = lineByLine.map((l) => l.text).join('\n');
-  const rawText =
-    countWordsUnicode(combinedFromLines) >= countWordsUnicode(rawTextFromModel)
-      ? combinedFromLines
-      : rawTextFromModel;
+  const rawText = finalLines.join('\n');
+  const totalWords = countWordsUnicode(rawText);
+  const totalCommas = countCommas(rawText);
 
-  const rawParagraphs = Array.isArray(parsed.paragraphs) ? parsed.paragraphs : [];
-  let paragraphs = rawParagraphs
-    .map((item, index) => {
-      const p = (item ?? {}) as Record<string, unknown>;
-      return {
-        id: `p_${index + 1}`,
-        heading:
-          typeof p.heading === 'string' && p.heading.trim() ? p.heading.trim() : undefined,
-        text: typeof p.text === 'string' ? p.text : String(p.text ?? ''),
-        uncertain: Boolean(p.uncertain),
-      };
-    })
-    .filter((p) => (p.heading && p.heading.trim()) || p.text.trim());
-
-  // Ensure Word paragraphs never have fewer words than the full line-by-line transcription
-  const paragraphWords = countWordsUnicode(
-    paragraphs.map((p) => `${p.heading ?? ''} ${p.text}`).join(' ')
-  );
-  const fullWordCount = countWordsUnicode(rawText);
-  if (paragraphs.length === 0 && rawText) {
-    paragraphs = [
-      {
-        id: 'p_1',
-        heading: undefined,
-        text: rawText,
-        uncertain: false,
-      },
-    ];
-  } else if (fullWordCount > paragraphWords && lineByLine.length > 0 && safeDocType === 'document') {
-    paragraphs = [
-      {
-        id: 'p_1',
-        heading: undefined,
-        text: rawText,
-        uncertain: false,
-      },
-    ];
-  }
+  const paragraphs =
+    finalLines.length > 0
+      ? [
+          {
+            id: 'p_1',
+            heading: undefined,
+            text: rawText,
+            uncertain: false,
+          },
+        ]
+      : [];
 
   const rawTables = Array.isArray(parsed.tables) ? parsed.tables : [];
   const tables = rawTables
@@ -297,14 +229,12 @@ function sanitizeExtractedPayload(parsed: Record<string, unknown>) {
         ? parsed.detectedLanguage.trim()
         : 'Auto-detected',
     documentType: safeDocType,
-    summary:
-      typeof parsed.summary === 'string' && parsed.summary.trim()
-        ? parsed.summary.trim()
-        : 'Complete verbatim transcription of handwritten page.',
+    summary: `${lineByLine.length} lines · ${totalWords} words · ${totalCommas} commas`,
     confidenceNotes,
     lineByLine,
-    totalWords: countWordsUnicode(rawText),
+    totalWords,
     totalLines: lineByLine.length,
+    totalCommas,
     paragraphs,
     tables,
     rawText,
@@ -314,28 +244,28 @@ function sanitizeExtractedPayload(parsed: Record<string, unknown>) {
 function buildLanguageInstruction(languageHint?: string): string {
   switch (languageHint) {
     case 'english':
-      return 'Expect primarily English handwriting (print or cursive).';
+      return 'Language: English handwriting.';
     case 'hindi':
-      return 'Expect primarily Hindi (Devanagari script) handwriting. Preserve accurate matras, halant, chandrabindu, conjunct characters, and Devanagari spelling. Do NOT transliterate Hindi into Roman letters.';
+      return 'Language: Hindi (Devanagari). Keep exact matras, halant, chandrabindu. Do not transliterate.';
     case 'hinglish':
-      return 'Expect mixed Hindi (Devanagari or Romanized Hinglish) and English handwriting. Preserve each word in the exact script it is written in.';
+      return 'Language: Mixed Hindi + English. Keep each word in its original script.';
     case 'numbers_tables':
-      return 'Focus heavily on verifying every handwritten digit (0 vs 6, 1 vs 7, 3 vs 8, 4 vs 9), decimal point, date, quantity, rate, and row total. Flag any arithmetic mismatch in confidenceNotes.';
+      return 'Focus on exact digits, dates, quantities, rates, and totals.';
     default:
-      return 'Auto-detect the script(s) on the page (English, Hindi/Devanagari, Hinglish, Marathi, Urdu, Bengali, etc.) and transcribe verbatim in the original script.';
+      return 'Auto-detect language/script and transcribe verbatim.';
   }
 }
 
 function buildModeInstruction(mode?: string): string {
   switch (mode) {
     case 'table':
-      return 'Prioritize exact table/row/column extraction for Excel. Keep EVERY single row including duplicate/repeated rows and words.';
+      return 'Extract structured table rows/columns into `tables`, preserving duplicate rows.';
     case 'ledger':
-      return 'This is a handwritten register, bill, invoice, or expense ledger. Extract EVERY line item into a clean table with accurate quantities, rates, and amounts. Double-check totals and note any mismatch in confidenceNotes.';
+      return 'Extract ledger/bill items into `tables` with exact quantities, rates, amounts, and total.';
     case 'document':
-      return 'Prioritize complete verbatim prose, headings, lists, and paragraphs for Word (.docx). Do NOT omit any repeated words or lines.';
+      return 'Notes/prose mode: keep `tables` empty unless a clear grid table exists.';
     default:
-      return 'Analyze the page carefully. Extract ALL text verbatim into lineByLine and rawText. Also extract clean structured tables for Excel when tabular/itemized data is present, and complete verbatim paragraphs for Word.';
+      return 'Populate `tables` only if structured tabular/bill rows exist; otherwise [].';
   }
 }
 
@@ -373,7 +303,7 @@ function formatApiError(err: unknown): { status: number; message: string } {
   };
 }
 
-async function runWithRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+async function runWithRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
@@ -389,7 +319,7 @@ async function runWithRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T>
       if (!retryable || attempt === maxRetries) {
         throw err;
       }
-      await new Promise((r) => setTimeout(r, 800 * Math.pow(2, attempt)));
+      await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
     }
   }
   throw lastError;
@@ -410,7 +340,6 @@ app.post('/api/ocr', async (req: Request, res: Response) => {
       languageHint?: string;
       mode?: string;
       highAccuracy?: boolean;
-      customInstruction?: string;
     };
 
     const dataBase64 = typeof body.dataBase64 === 'string' ? body.dataBase64.trim() : '';
@@ -442,54 +371,37 @@ app.post('/api/ocr', async (req: Request, res: Response) => {
     const ai = getGeminiClient();
     const isPdf = mimeType === 'application/pdf';
     const mediaBlock = isPdf
-      ? {
-          type: 'document' as const,
-          mime_type: mimeType,
-          data: cleanBase64,
-        }
-      : {
-          type: 'image' as const,
-          mime_type: mimeType,
-          data: cleanBase64,
-        };
+      ? { type: 'document' as const, mime_type: mimeType, data: cleanBase64 }
+      : { type: 'image' as const, mime_type: mimeType, data: cleanBase64 };
 
     const systemInstruction = [
-      'You are an ultra-accurate verbatim handwriting OCR specialist.',
-      'MANDATORY RULES (FOLLOW WITHOUT EXCEPTION):',
-      '1. Read EVERY SINGLE LINE from top to bottom and EVERY SINGLE WORD from left to right. Never skip a single line, word, bullet, heading, margin note, or digit.',
-      '2. REPEATED WORDS RULE: If the same word, phrase, name, or number appears multiple times on the page (whether 2 times, 5 times, 20 times, or 100 times — for example handwriting practice, chants/naam-jap, tally lists, attendance, or repeated entries), you MUST write EVERY single occurrence individually in exact order. Count carefully! NEVER deduplicate, NEVER summarize, NEVER write "(repeated X times)", NEVER write "etc." or "...". Zero words may be missing.',
-      '3. Populate `lineByLine` first with EVERY line from top to bottom, then make sure `rawText` contains the exact same complete text joined by newlines, and make sure `paragraphs` and `tables` preserve ALL repeated words/rows without omission.',
-      '4. Never invent words that are not visible on the page. If a word is smudged or unclear, transcribe your best careful reading and note it in `confidenceNotes`.',
+      'Transcribe handwritten text verbatim into JSON fast and accurately.',
+      'Rules: Read every line top-to-bottom. Keep exact spelling, matras, commas (,), periods (.), dandas (।), and punctuation. Write repeated words EVERY time they appear — never skip, shorten, or deduplicate.',
       buildLanguageInstruction(body.languageHint),
       buildModeInstruction(body.mode),
-      body.customInstruction && body.customInstruction.trim()
-        ? `User refinement request: ${body.customInstruction.trim().slice(0, 600)}`
-        : '',
-    ]
-      .filter(Boolean)
-      .join('\n\n');
+    ].join(' ');
 
-    const promptText =
-      'Carefully scan this handwritten page line by line, left to right, top to bottom. Transcribe EVERY single line and EVERY single word verbatim. If any word repeats multiple times, count every repetition accurately and output that word the exact number of times it appears — do not skip even a single word.';
+    const selectedModel = body.highAccuracy ? ACCURATE_MODEL_NAME : FAST_MODEL_NAME;
+    const selectedThinking = body.highAccuracy ? 'low' : 'minimal';
 
     const interaction = await runWithRetry(() =>
       ai.interactions.create({
-        model: MODEL_NAME,
+        model: selectedModel,
         system_instruction: systemInstruction,
         input: [
           mediaBlock,
           {
             type: 'text',
-            text: promptText,
+            text: 'Read every line verbatim keeping every spelling, comma, and repeated word.',
           },
         ],
         generation_config: {
-          thinking_level: body.highAccuracy ? 'medium' : 'low',
+          thinking_level: selectedThinking,
         },
         response_format: {
           type: 'text',
           mime_type: 'application/json',
-          schema: EXTRACTION_SCHEMA,
+          schema: FAST_EXTRACTION_SCHEMA,
         },
         store: false,
       })
@@ -498,7 +410,7 @@ app.post('/api/ocr', async (req: Request, res: Response) => {
     const rawJson = interaction.output_text?.trim();
     if (!rawJson) {
       res.status(502).json({
-        error: 'The reader returned an empty result. Please try again with a clearer image.',
+        error: 'The reader returned an empty result. Please try again.',
       });
       return;
     }
@@ -508,12 +420,12 @@ app.post('/api/ocr', async (req: Request, res: Response) => {
       parsed = JSON.parse(rawJson) as Record<string, unknown>;
     } catch {
       res.status(502).json({
-        error: 'Could not parse structured output from the reader. Please try scanning again.',
+        error: 'Could not parse structured output. Please try scanning again.',
       });
       return;
     }
 
-    res.json({ result: sanitizeExtractedPayload(parsed) });
+    res.json({ result: sanitizeFastPayload(parsed) });
   } catch (err) {
     const formatted = formatApiError(err);
     res.status(formatted.status).json({ error: formatted.message });
@@ -538,19 +450,32 @@ app.post('/api/refine', async (req: Request, res: Response) => {
     }
 
     const ai = getGeminiClient();
+    const compactInput = {
+      title: body.currentData.title,
+      detectedLanguage: body.currentData.detectedLanguage,
+      documentType: body.currentData.documentType,
+      lines: Array.isArray(body.currentData.lineByLine)
+        ? (body.currentData.lineByLine as { text?: string }[]).map((l) => l.text ?? '')
+        : String(body.currentData.rawText ?? '')
+            .split('\n')
+            .filter(Boolean),
+      tables: body.currentData.tables ?? [],
+      confidenceNotes: body.currentData.confidenceNotes ?? [],
+    };
+
     const interaction = await runWithRetry(() =>
       ai.interactions.create({
-        model: MODEL_NAME,
+        model: FAST_MODEL_NAME,
         system_instruction:
-          'You are a careful verbatim document editor. Apply ONLY the requested update while strictly keeping EVERY word and EVERY repeated occurrence intact (never deduplicate or delete repeated words unless explicitly asked). Keep `lineByLine`, `rawText`, `paragraphs`, and `tables` synchronized.',
-        input: `Current extracted document JSON:\n${JSON.stringify(body.currentData).slice(0, 45000)}\n\nRequested update:\n${instruction.slice(0, 800)}`,
+          'Apply ONLY the requested edit while preserving EVERY repeated word, spelling, and comma unless explicitly asked to change them.',
+        input: `Document:\n${JSON.stringify(compactInput).slice(0, 35000)}\n\nInstruction:\n${instruction.slice(0, 600)}`,
         generation_config: {
-          thinking_level: 'low',
+          thinking_level: 'minimal',
         },
         response_format: {
           type: 'text',
           mime_type: 'application/json',
-          schema: EXTRACTION_SCHEMA,
+          schema: REFINE_SCHEMA,
         },
         store: false,
       })
@@ -563,7 +488,7 @@ app.post('/api/refine', async (req: Request, res: Response) => {
     }
 
     const parsed = JSON.parse(rawJson) as Record<string, unknown>;
-    res.json({ result: sanitizeExtractedPayload(parsed) });
+    res.json({ result: sanitizeFastPayload(parsed) });
   } catch (err) {
     const formatted = formatApiError(err);
     res.status(formatted.status).json({ error: formatted.message });

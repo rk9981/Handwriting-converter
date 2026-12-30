@@ -2,7 +2,7 @@ import { Plus, Trash2 } from 'lucide-react';
 import type { ExtractedContent, ExtractedParagraph, UiLocale } from '../types';
 import { getCopy } from '../i18n';
 import { makeId } from '../utils/imageUtils';
-import { computeWordStats, countWordsInLine } from '../utils/wordCount';
+import { countCommas, computeWordStats, countWordsInLine } from '../utils/wordCount';
 
 interface WordDocumentEditorProps {
   content: ExtractedContent;
@@ -131,10 +131,13 @@ export function WordDocumentEditor({
                       Line
                     </th>
                     <th className="border border-white/25 px-3 py-2">
-                      Exact Text (Every Repeated Word Kept)
+                      Exact Text (Every Spelling &amp; Comma Kept)
                     </th>
                     <th className="w-16 border border-white/25 px-2 py-2 text-right font-mono">
                       Words
+                    </th>
+                    <th className="w-20 border border-white/25 px-2 py-2 text-right font-mono">
+                      Commas
                     </th>
                   </tr>
                 </thead>
@@ -149,6 +152,9 @@ export function WordDocumentEditor({
                       </td>
                       <td className="border border-block-blue/20 px-2 py-1.5 text-right font-mono text-xs font-bold tabular-nums text-block-orange">
                         {countWordsInLine(line)}
+                      </td>
+                      <td className="border border-block-blue/20 px-2 py-1.5 text-right font-mono text-xs font-bold tabular-nums text-block-rose">
+                        {countCommas(line)}
                       </td>
                     </tr>
                   ))}

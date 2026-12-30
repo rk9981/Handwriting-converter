@@ -17,6 +17,7 @@ export interface TranscribedLine {
   lineNumber: number;
   text: string;
   wordCount: number;
+  commaCount: number;
 }
 
 export interface ExtractedParagraph {
@@ -42,6 +43,7 @@ export interface ExtractedContent {
   lineByLine: TranscribedLine[];
   totalWords: number;
   totalLines: number;
+  totalCommas: number;
   paragraphs: ExtractedParagraph[];
   tables: ExtractedTable[];
   rawText: string;

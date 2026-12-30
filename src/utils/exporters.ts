@@ -25,7 +25,7 @@ import type {
   ScannedDocument,
 } from '../types';
 import { sanitizeFileName } from './imageUtils';
-import { computeWordStats, countWordsInLine } from './wordCount';
+import { countCommas, computeWordStats, countWordsInLine } from './wordCount';
 
 // ISO A4 dimensions in twips (210mm x 297mm)
 const A4_WIDTH_TWIPS = 11906;
@@ -185,21 +185,21 @@ function buildLineByLineWorksheet(content: ExtractedContent): XLSX.WorkSheet {
   const aoa: (string | number)[][] = [
     [content.title],
     [
-      `Language: ${content.detectedLanguage}  |  Lines: ${stats.totalLines}  |  Total Words: ${stats.totalWords}  |  Date: ${dateStr}  |  A4`,
+      `Language: ${content.detectedLanguage}  |  Lines: ${stats.totalLines}  |  Total Words: ${stats.totalWords}  |  Commas: ${stats.totalCommas}  |  Date: ${dateStr}  |  A4`,
     ],
     [],
-    ['Line #', 'Exact Text (Every Word & Repeat Kept)', 'Words'],
+    ['Line #', 'Exact Text (Every Word, Spelling & Comma Kept)', 'Words', 'Commas'],
   ];
 
   lines.forEach((line, idx) => {
-    aoa.push([idx + 1, line, countWordsInLine(line)]);
+    aoa.push([idx + 1, line, countWordsInLine(line), countCommas(line)]);
   });
-  aoa.push(['', 'TOTAL WORDS (WITH REPEATS)', stats.totalWords]);
+  aoa.push(['', 'TOTAL (WITH REPEATS & COMMAS)', stats.totalWords, stats.totalCommas]);
 
   const ws = XLSX.utils.aoa_to_sheet(aoa);
   ws['!merges'] = [
-    { s: { r: 0, c: 0 }, e: { r: 0, c: 2 } },
-    { s: { r: 1, c: 0 }, e: { r: 1, c: 2 } },
+    { s: { r: 0, c: 0 }, e: { r: 0, c: 3 } },
+    { s: { r: 1, c: 0 }, e: { r: 1, c: 3 } },
   ];
 
   const rowHeights = aoa.map((row, idx) => {
@@ -208,10 +208,10 @@ function buildLineByLineWorksheet(content: ExtractedContent): XLSX.WorkSheet {
     if (idx === 2) return 10;
     if (idx === 3) return 24;
     const len = String(row[1] ?? '').length;
-    return len > 72 ? Math.min(84, Math.ceil(len / 68) * 18) : 21;
+    return len > 68 ? Math.min(84, Math.ceil(len / 64) * 18) : 21;
   });
 
-  applyA4SheetLayout(ws, [9, 68, 12], rowHeights);
+  applyA4SheetLayout(ws, [8, 62, 10, 10], rowHeights);
   return ws;
 }
 
@@ -477,20 +477,21 @@ function createDocxSectionsForDocument(
       new TableRow({
         tableHeader: true,
         children: [
-          { text: 'Line', width: 10, align: AlignmentType.CENTER },
-          { text: 'Exact Text (Every Repeated Word Kept)', width: 78, align: AlignmentType.LEFT },
-          { text: 'Words', width: 12, align: AlignmentType.RIGHT },
+          { text: 'Line', width: 9, align: AlignmentType.CENTER },
+          { text: 'Exact Text (Every Spelling & Comma Kept)', width: 69, align: AlignmentType.LEFT },
+          { text: 'Words', width: 11, align: AlignmentType.RIGHT },
+          { text: 'Commas', width: 11, align: AlignmentType.RIGHT },
         ].map(
           (h) =>
             new TableCell({
               width: { size: h.width, type: WidthType.PERCENTAGE },
               shading: { type: ShadingType.CLEAR, color: 'auto', fill: '1E40AF' },
-              margins: { top: 80, bottom: 80, left: 100, right: 100 },
+              margins: { top: 80, bottom: 80, left: 85, right: 85 },
               borders: { top: border, bottom: border, left: border, right: border },
               children: [
                 new Paragraph({
                   alignment: h.align,
-                  children: [new TextRun({ text: h.text, bold: true, size: 19, color: 'FFFFFF' })],
+                  children: [new TextRun({ text: h.text, bold: true, size: 18, color: 'FFFFFF' })],
                 }),
               ],
             })
@@ -501,12 +502,12 @@ function createDocxSectionsForDocument(
           new TableRow({
             children: [
               new TableCell({
-                width: { size: 10, type: WidthType.PERCENTAGE },
+                width: { size: 9, type: WidthType.PERCENTAGE },
                 shading:
                   idx % 2 === 1
                     ? { type: ShadingType.CLEAR, color: 'auto', fill: 'F8FAFC' }
                     : undefined,
-                margins: { top: 65, bottom: 65, left: 80, right: 80 },
+                margins: { top: 65, bottom: 65, left: 70, right: 70 },
                 borders: { top: border, bottom: border, left: border, right: border },
                 children: [
                   new Paragraph({
@@ -516,12 +517,12 @@ function createDocxSectionsForDocument(
                 ],
               }),
               new TableCell({
-                width: { size: 78, type: WidthType.PERCENTAGE },
+                width: { size: 69, type: WidthType.PERCENTAGE },
                 shading:
                   idx % 2 === 1
                     ? { type: ShadingType.CLEAR, color: 'auto', fill: 'F8FAFC' }
                     : undefined,
-                margins: { top: 65, bottom: 65, left: 100, right: 100 },
+                margins: { top: 65, bottom: 65, left: 95, right: 95 },
                 borders: { top: border, bottom: border, left: border, right: border },
                 children: [
                   new Paragraph({
@@ -530,12 +531,12 @@ function createDocxSectionsForDocument(
                 ],
               }),
               new TableCell({
-                width: { size: 12, type: WidthType.PERCENTAGE },
+                width: { size: 11, type: WidthType.PERCENTAGE },
                 shading:
                   idx % 2 === 1
                     ? { type: ShadingType.CLEAR, color: 'auto', fill: 'F8FAFC' }
                     : undefined,
-                margins: { top: 65, bottom: 65, left: 80, right: 80 },
+                margins: { top: 65, bottom: 65, left: 70, right: 70 },
                 borders: { top: border, bottom: border, left: border, right: border },
                 children: [
                   new Paragraph({
@@ -546,6 +547,28 @@ function createDocxSectionsForDocument(
                         bold: true,
                         size: 19,
                         color: '9A3412',
+                      }),
+                    ],
+                  }),
+                ],
+              }),
+              new TableCell({
+                width: { size: 11, type: WidthType.PERCENTAGE },
+                shading:
+                  idx % 2 === 1
+                    ? { type: ShadingType.CLEAR, color: 'auto', fill: 'F8FAFC' }
+                    : undefined,
+                margins: { top: 65, bottom: 65, left: 70, right: 70 },
+                borders: { top: border, bottom: border, left: border, right: border },
+                children: [
+                  new Paragraph({
+                    alignment: AlignmentType.RIGHT,
+                    children: [
+                      new TextRun({
+                        text: String(countCommas(line)),
+                        bold: true,
+                        size: 19,
+                        color: 'BE123C',
                       }),
                     ],
                   }),

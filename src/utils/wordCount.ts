@@ -7,6 +7,7 @@ export interface WordStats {
   totalWords: number;
   uniqueWords: number;
   totalLines: number;
+  totalCommas: number;
   repeatedWords: WordFrequency[];
   allFrequencies: WordFrequency[];
 }
@@ -19,13 +20,31 @@ export function tokenizeWords(text: string): string[] {
   if (!text) return [];
   const cleaned = text.replace(/\r\n/g, '\n').trim();
   if (!cleaned) return [];
-  // Match sequences of letters, combining marks (essential for Devanagari matras), and digits
   const matches = cleaned.match(/[\p{L}\p{M}\p{N}]+(?:['’\-/][\p{L}\p{M}\p{N}]+)*/gu);
   return matches ? matches.filter((w) => w.length > 0) : [];
 }
 
+/**
+ * Splits a line into whitespace-separated verbatim tokens keeping
+ * exact spelling, commas, periods, dandas, semicolons, colons, etc. attached
+ * so the user can inspect that zero spellings or commas are missing.
+ */
+export function tokenizeExactWithPunctuation(line: string): string[] {
+  if (!line) return [];
+  return line
+    .trim()
+    .split(/\s+/)
+    .filter((token) => token.length > 0);
+}
+
 export function countWordsInLine(line: string): number {
   return tokenizeWords(line).length;
+}
+
+export function countCommas(text: string): number {
+  if (!text) return 0;
+  const matches = text.match(/[,،]/g);
+  return matches ? matches.length : 0;
 }
 
 export function computeWordStats(text: string): WordStats {
@@ -58,6 +77,7 @@ export function computeWordStats(text: string): WordStats {
     totalWords: tokens.length,
     uniqueWords: map.size,
     totalLines: lines.length,
+    totalCommas: countCommas(normalized),
     repeatedWords,
     allFrequencies,
   };

@@ -32,8 +32,14 @@ import {
   makeId,
   readFileAsDataUrl,
   rotateImageDataUrl,
+  sanitizeFileName,
 } from './utils/imageUtils';
-import { computeWordStats, countWordsInLine } from './utils/wordCount';
+import {
+  computeWordStats,
+  countCommas,
+  countWordsInLine,
+  tokenizeExactWithPunctuation,
+} from './utils/wordCount';
 import { downloadExcel, downloadWord } from './utils/exporters';
 import { SpreadsheetEditor } from './components/SpreadsheetEditor';
 import { WordDocumentEditor } from './components/WordDocumentEditor';
@@ -102,7 +108,7 @@ export default function App() {
   const [languageHint, setLanguageHint] = useState<DocumentLanguageHint>('auto');
   const [extractionMode, setExtractionMode] = useState<ExtractionMode>('auto');
   const [preferredOutput, setPreferredOutput] = useState<PreferredOutput>('excel');
-  const [highAccuracy, setHighAccuracy] = useState<boolean>(true);
+  const [highAccuracy, setHighAccuracy] = useState<boolean>(false);
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [cameraOpen, setCameraOpen] = useState<boolean>(false);
   const [folderModalOpen, setFolderModalOpen] = useState<boolean>(false);
@@ -135,6 +141,8 @@ export default function App() {
         lineNumber: idx + 1,
         text: lineText,
         wordCount: countWordsInLine(lineText),
+        commaCount: countCommas(lineText),
+        tokens: tokenizeExactWithPunctuation(lineText),
       }));
   }, [activeDoc?.data]);
 
@@ -202,19 +210,20 @@ export default function App() {
       );
 
       try {
-        const processedDataUrl = await rotateImageDataUrl(
+        const processed = await rotateImageDataUrl(
           doc.previewDataUrl,
           doc.mimeType,
           targetRotation,
-          targetContrast
+          targetContrast,
+          1600
         );
 
         const response = await fetch('/api/ocr', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            dataBase64: processedDataUrl,
-            mimeType: targetRotation !== 0 || targetContrast ? 'image/jpeg' : doc.mimeType,
+            dataBase64: processed.dataUrl,
+            mimeType: processed.mimeType,
             languageHint: targetLang,
             mode: targetMode,
             highAccuracy: targetAccuracy,
@@ -245,13 +254,11 @@ export default function App() {
         setDocuments((prev) => prev.map((d) => (d.id === doc.id ? updatedDoc : d)));
         upsertHistoryItem(updatedDoc);
 
-        // Automatically open the exact sheet format the user asked for
-        if (doc.preferredOutput === 'word') {
-          setEditorTab('word');
-        } else if (doc.preferredOutput === 'excel') {
-          setEditorTab(result.tables.length > 0 ? 'excel' : 'lines');
+        // Open exact line-by-line spelling/comma check right after upload so every word & comma is immediately verified
+        if (doc.preferredOutput === 'excel' && result.tables.length > 0 && (result.documentType === 'table' || result.documentType === 'ledger')) {
+          setEditorTab('excel');
         } else {
-          setEditorTab(result.tables.length > 0 ? 'excel' : 'word');
+          setEditorTab('lines');
         }
       } catch (err) {
         const message =
@@ -321,8 +328,11 @@ export default function App() {
       setActiveDocId(validDocs[0].id);
       setActiveView('workspace');
 
-      for (const doc of validDocs) {
-        await runOcrForDocument(doc);
+      // Process up to 2 pages concurrently for fast multi-page conversion
+      const concurrency = 2;
+      for (let i = 0; i < validDocs.length; i += concurrency) {
+        const batch = validDocs.slice(i, i + concurrency);
+        await Promise.all(batch.map((doc) => runOcrForDocument(doc)));
       }
     },
     [extractionMode, languageHint, preferredOutput, runOcrForDocument]
@@ -376,6 +386,7 @@ export default function App() {
       ...updated,
       totalWords: stats.totalWords,
       totalLines: stats.totalLines,
+      totalCommas: stats.totalCommas,
     };
     const nextDoc: ScannedDocument = { ...activeDoc, data: synced };
     setDocuments((prev) => prev.map((d) => (d.id === activeDoc.id ? nextDoc : d)));
@@ -394,6 +405,7 @@ export default function App() {
         lineNumber: idx + 1,
         text,
         wordCount: countWordsInLine(text),
+        commaCount: countCommas(text),
       }));
 
     handleUpdateActiveData({
@@ -402,6 +414,7 @@ export default function App() {
       lineByLine: nextLines,
       totalWords: stats.totalWords,
       totalLines: stats.totalLines,
+      totalCommas: stats.totalCommas,
     });
   };
 
@@ -1112,9 +1125,9 @@ export default function App() {
                           </div>
                         ) : activeDoc.data ? (
                           <>
-                            {/* 4 Solid Distinctly Colored Word Count Tiles with White Lettering */}
+                            {/* 4 Solid Distinctly Colored Word & Comma Count Tiles */}
                             <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                              <div className="rounded-sm bg-block-indigo p-3.5 text-white">
+                              <div className="rounded-sm bg-block-indigo p-3 text-white">
                                 <p className="text-[11px] font-semibold text-white/90">
                                   {copy.totalLinesLabel}
                                 </p>
@@ -1122,7 +1135,7 @@ export default function App() {
                                   {activeStats.totalLines}
                                 </p>
                               </div>
-                              <div className="rounded-sm bg-block-orange p-3.5 text-white">
+                              <div className="rounded-sm bg-block-orange p-3 text-white">
                                 <p className="text-[11px] font-semibold text-white/90">
                                   {copy.totalWordsLabel}
                                 </p>
@@ -1130,15 +1143,15 @@ export default function App() {
                                   {activeStats.totalWords}
                                 </p>
                               </div>
-                              <div className="rounded-sm bg-block-teal p-3.5 text-white">
+                              <div className="rounded-sm bg-block-rose p-3 text-white">
                                 <p className="text-[11px] font-semibold text-white/90">
-                                  {copy.uniqueWordsLabel}
+                                  {copy.totalCommasLabel}
                                 </p>
                                 <p className="mt-0.5 font-mono text-2xl font-bold tabular-nums">
-                                  {activeStats.uniqueWords}
+                                  {activeStats.totalCommas}
                                 </p>
                               </div>
-                              <div className="rounded-sm bg-block-plum p-3.5 text-white">
+                              <div className="rounded-sm bg-block-plum p-3 text-white">
                                 <p className="text-[11px] font-semibold text-white/90">
                                   {copy.repeatsLabel}
                                 </p>
@@ -1148,7 +1161,118 @@ export default function App() {
                               </div>
                             </div>
 
-                            {/* Output Format Choice & Primary A4 Download Block */}
+                            {/* Medium-Sized Solid Colored Excel & Word Folder Display Cards */}
+                            <div className="grid gap-3 sm:grid-cols-2">
+                              {(activeOutputChoice === 'excel' ||
+                                activeOutputChoice === 'both') && (
+                                <div className="flex min-h-[132px] flex-col justify-between rounded-sm bg-block-emerald p-4 text-white shadow-sm">
+                                  <div className="flex items-start gap-3">
+                                    <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-sm bg-white/20">
+                                      <FileSpreadsheet className="h-6 w-6 text-white" />
+                                    </div>
+                                    <div className="min-w-0">
+                                      <p className="text-[11px] font-semibold uppercase tracking-wide text-white/85">
+                                        {copy.excelFolderLabel}
+                                      </p>
+                                      <p className="truncate font-display text-sm font-bold text-white">
+                                        {sanitizeFileName(activeDoc.data.title)}_A4.xlsx
+                                      </p>
+                                      <p className="mt-0.5 font-mono text-[11px] tabular-nums text-white/90">
+                                        A4 · {activeStats.totalLines} lines · {activeStats.totalWords} words · {activeStats.totalCommas} ,
+                                      </p>
+                                    </div>
+                                  </div>
+                                  <div className="mt-3 flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => downloadExcel(activeDoc.data!)}
+                                      className="flex-1 rounded-xs bg-white px-3 py-2 text-xs font-bold text-block-emerald hover:bg-emerald-50 whitespace-nowrap"
+                                    >
+                                      {copy.clickDownload} (.xlsx)
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditorTab('excel')}
+                                      className="rounded-xs bg-white/20 px-3 py-2 text-xs font-bold text-white hover:bg-white/30 whitespace-nowrap"
+                                    >
+                                      Open
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+
+                              {(activeOutputChoice === 'word' ||
+                                activeOutputChoice === 'both') && (
+                                <div className="flex min-h-[132px] flex-col justify-between rounded-sm bg-block-blue p-4 text-white shadow-sm">
+                                  <div className="flex items-start gap-3">
+                                    <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-sm bg-white/20">
+                                      <FileText className="h-6 w-6 text-white" />
+                                    </div>
+                                    <div className="min-w-0">
+                                      <p className="text-[11px] font-semibold uppercase tracking-wide text-white/85">
+                                        {copy.wordFolderLabel}
+                                      </p>
+                                      <p className="truncate font-display text-sm font-bold text-white">
+                                        {sanitizeFileName(activeDoc.data.title)}_A4.docx
+                                      </p>
+                                      <p className="mt-0.5 font-mono text-[11px] tabular-nums text-white/90">
+                                        A4 · {activeStats.totalLines} lines · {activeStats.totalWords} words · {activeStats.totalCommas} ,
+                                      </p>
+                                    </div>
+                                  </div>
+                                  <div className="mt-3 flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        downloadWord(activeDoc.data!, activeDoc.fileName)
+                                      }
+                                      className="flex-1 rounded-xs bg-white px-3 py-2 text-xs font-bold text-block-blue hover:bg-blue-50 whitespace-nowrap"
+                                    >
+                                      {copy.clickDownload} (.docx)
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditorTab('word')}
+                                      className="rounded-xs bg-white/20 px-3 py-2 text-xs font-bold text-white hover:bg-white/30 whitespace-nowrap"
+                                    >
+                                      Open
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+
+                              {activeOutputChoice !== 'both' && (
+                                <div className="flex min-h-[132px] flex-col justify-between rounded-sm bg-block-plum p-4 text-white shadow-sm">
+                                  <div className="flex items-start gap-3">
+                                    <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-sm bg-white/20">
+                                      <FolderDown className="h-6 w-6 text-white" />
+                                    </div>
+                                    <div className="min-w-0">
+                                      <p className="text-[11px] font-semibold uppercase tracking-wide text-white/85">
+                                        {copy.zipFolderLabel}
+                                      </p>
+                                      <p className="truncate font-display text-sm font-bold text-white">
+                                        {sanitizeFileName(activeDoc.data.title)}_A4.zip
+                                      </p>
+                                      <p className="mt-0.5 text-[11px] text-white/90">
+                                        {copy.a4Label}
+                                      </p>
+                                    </div>
+                                  </div>
+                                  <div className="mt-3 flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => setFolderModalOpen(true)}
+                                      className="flex-1 rounded-xs bg-white px-3 py-2 text-xs font-bold text-block-plum hover:bg-violet-50 whitespace-nowrap"
+                                    >
+                                      {copy.downloadFolder}
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Output Title & Format Switch Block */}
                             <div className="rounded-sm border-2 border-block-indigo bg-surface p-4">
                               <div className="flex flex-wrap items-center justify-between gap-3">
                                 <div className="min-w-0 flex-1">
@@ -1170,7 +1294,6 @@ export default function App() {
                                   </p>
                                 </div>
 
-                                {/* Quick switch between Excel Only / Word Only / Both */}
                                 <div className="flex items-center gap-1.5">
                                   {(
                                     [
@@ -1195,34 +1318,6 @@ export default function App() {
                                 </div>
                               </div>
 
-                              {/* Deliver exactly the chosen A4 download button(s) */}
-                              <div className="mt-4 flex flex-wrap items-center gap-2.5">
-                                {(activeOutputChoice === 'excel' ||
-                                  activeOutputChoice === 'both') && (
-                                  <button
-                                    type="button"
-                                    onClick={() => downloadExcel(activeDoc.data!)}
-                                    className="inline-flex flex-1 items-center justify-center gap-2 rounded-sm bg-block-emerald px-5 py-3 text-sm font-bold text-white hover:bg-block-emerald-dark whitespace-nowrap"
-                                  >
-                                    <FileSpreadsheet className="h-4 w-4" />
-                                    {copy.downloadExcel}
-                                  </button>
-                                )}
-                                {(activeOutputChoice === 'word' ||
-                                  activeOutputChoice === 'both') && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      downloadWord(activeDoc.data!, activeDoc.fileName)
-                                    }
-                                    className="inline-flex flex-1 items-center justify-center gap-2 rounded-sm bg-block-blue px-5 py-3 text-sm font-bold text-white hover:bg-block-blue-dark whitespace-nowrap"
-                                  >
-                                    <FileText className="h-4 w-4" />
-                                    {copy.downloadWord}
-                                  </button>
-                                )}
-                              </div>
-
                               {activeDoc.data.confidenceNotes.length > 0 && (
                                 <div className="mt-3 rounded-sm bg-block-amber px-3.5 py-2.5 text-white">
                                   <p className="text-xs font-bold">
@@ -1238,6 +1333,17 @@ export default function App() {
 
                               {/* 4 Solid Colored Navigation Tabs with White Lettering */}
                               <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditorTab('lines')}
+                                  className={`rounded-sm bg-block-indigo px-3 py-2 text-xs font-bold text-white transition-all whitespace-nowrap ${
+                                    editorTab === 'lines'
+                                      ? 'ring-2 ring-offset-1 ring-ink'
+                                      : 'opacity-75 hover:opacity-100'
+                                  }`}
+                                >
+                                  {copy.tabLines} ({activeStats.totalLines})
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => setEditorTab('excel')}
@@ -1259,17 +1365,6 @@ export default function App() {
                                   }`}
                                 >
                                   {copy.tabWord}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setEditorTab('lines')}
-                                  className={`rounded-sm bg-block-indigo px-3 py-2 text-xs font-bold text-white transition-all whitespace-nowrap ${
-                                    editorTab === 'lines'
-                                      ? 'ring-2 ring-offset-1 ring-ink'
-                                      : 'opacity-75 hover:opacity-100'
-                                  }`}
-                                >
-                                  {copy.tabLines} ({activeStats.totalLines})
                                 </button>
                                 <button
                                   type="button"
@@ -1314,7 +1409,7 @@ export default function App() {
                                 <div className="space-y-4">
                                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-sm bg-block-indigo px-4 py-2.5 text-white">
                                     <p className="font-mono text-xs font-bold tabular-nums">
-                                      {activeStats.totalLines} lines · {activeStats.totalWords} exact words
+                                      {activeStats.totalLines} lines · {activeStats.totalWords} words · {activeStats.totalCommas} commas (,)
                                     </p>
                                     <button
                                       type="button"
@@ -1343,10 +1438,13 @@ export default function App() {
                                             Line
                                           </th>
                                           <th className="border border-white/25 px-3 py-2">
-                                            Exact Text (Every Repeated Word Kept)
+                                            {copy.spellingCheckLabel}
+                                          </th>
+                                          <th className="w-16 border border-white/25 px-2 py-2 text-right font-mono">
+                                            Words
                                           </th>
                                           <th className="w-20 border border-white/25 px-2 py-2 text-right font-mono">
-                                            Words
+                                            Commas
                                           </th>
                                         </tr>
                                       </thead>
@@ -1356,14 +1454,37 @@ export default function App() {
                                             key={line.lineNumber}
                                             className={idx % 2 === 1 ? 'bg-indigo-50/40' : 'bg-surface'}
                                           >
-                                            <td className="border border-block-indigo/20 px-2 py-2 text-center font-mono text-xs font-bold tabular-nums text-block-indigo">
+                                            <td className="border border-block-indigo/20 px-2 py-2.5 text-center align-top font-mono text-xs font-bold tabular-nums text-block-indigo">
                                               {line.lineNumber}
                                             </td>
-                                            <td className="border border-block-indigo/20 px-3 py-2 text-sm text-ink">
-                                              {line.text}
+                                            <td className="border border-block-indigo/20 px-3 py-2.5">
+                                              <p className="text-sm font-medium text-ink">
+                                                {line.text}
+                                              </p>
+                                              {/* Per-word exact spelling & comma verification row */}
+                                              <div className="mt-1.5 flex flex-wrap gap-x-2 gap-y-1 border-t border-block-indigo/10 pt-1.5 font-mono text-[11px] text-ink-muted">
+                                                {line.tokens.map((tok, tIdx) => {
+                                                  const hasComma = tok.includes(',');
+                                                  return (
+                                                    <span
+                                                      key={`${line.lineNumber}_${tIdx}`}
+                                                      className={
+                                                        hasComma
+                                                          ? 'font-bold text-block-rose'
+                                                          : 'text-ink-muted'
+                                                      }
+                                                    >
+                                                      {tIdx + 1}.{tok}
+                                                    </span>
+                                                  );
+                                                })}
+                                              </div>
                                             </td>
-                                            <td className="border border-block-indigo/20 px-3 py-2 text-right font-mono text-xs font-bold tabular-nums text-block-orange">
+                                            <td className="border border-block-indigo/20 px-2 py-2.5 text-right align-top font-mono text-xs font-bold tabular-nums text-block-orange">
                                               {line.wordCount}
+                                            </td>
+                                            <td className="border border-block-indigo/20 px-2 py-2.5 text-right align-top font-mono text-xs font-bold tabular-nums text-block-rose">
+                                              {line.commaCount}
                                             </td>
                                           </tr>
                                         ))}
@@ -1374,10 +1495,13 @@ export default function App() {
                                             Σ
                                           </td>
                                           <td className="border border-white/25 px-3 py-2">
-                                            {copy.totalWordsLabel}
+                                            TOTAL ({activeStats.totalLines} lines)
                                           </td>
-                                          <td className="border border-white/25 px-3 py-2 text-right tabular-nums">
+                                          <td className="border border-white/25 px-2 py-2 text-right tabular-nums">
                                             {activeStats.totalWords}
+                                          </td>
+                                          <td className="border border-white/25 px-2 py-2 text-right tabular-nums">
+                                            {activeStats.totalCommas}
                                           </td>
                                         </tr>
                                       </tfoot>
@@ -1389,7 +1513,7 @@ export default function App() {
                                       htmlFor="raw-lines-editor"
                                       className="mb-1.5 block text-xs font-bold text-block-indigo"
                                     >
-                                      Edit full text directly (updates counts live)
+                                      Edit full text directly (updates words &amp; commas live)
                                     </label>
                                     <textarea
                                       id="raw-lines-editor"

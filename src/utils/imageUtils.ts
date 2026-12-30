@@ -24,7 +24,9 @@ export function readFileAsDataUrl(file: Blob): Promise<string> {
   });
 }
 
-export async function fetchUrlAsDataUrl(url: string): Promise<{ dataUrl: string; mimeType: string; sizeBytes: number }> {
+export async function fetchUrlAsDataUrl(
+  url: string
+): Promise<{ dataUrl: string; mimeType: string; sizeBytes: number }> {
   const response = await fetch(url);
   if (!response.ok) {
     throw new Error('Could not load sample image.');
@@ -38,30 +40,45 @@ export async function fetchUrlAsDataUrl(url: string): Promise<{ dataUrl: string;
   };
 }
 
+/**
+ * Prepares an image for blazing-fast, crisp OCR:
+ * - Downscales oversized camera photos (>1600px) so upload & vision processing stay super fast
+ * - Applies optional rotation & high contrast in a single pass
+ */
 export function rotateImageDataUrl(
   dataUrl: string,
   mimeType: string,
   rotationDeg: number,
-  highContrast = false
-): Promise<string> {
+  highContrast = false,
+  maxDimension = 1600
+): Promise<{ dataUrl: string; mimeType: string }> {
   const normalized = ((rotationDeg % 360) + 360) % 360;
-  if (normalized === 0 && !highContrast) {
-    return Promise.resolve(dataUrl);
-  }
   if (!mimeType.startsWith('image/')) {
-    return Promise.resolve(dataUrl);
+    return Promise.resolve({ dataUrl, mimeType });
   }
 
   return new Promise((resolve) => {
     const img = new Image();
     img.onload = () => {
+      const needsResize = img.naturalWidth > maxDimension || img.naturalHeight > maxDimension;
+      if (normalized === 0 && !highContrast && !needsResize) {
+        resolve({ dataUrl, mimeType });
+        return;
+      }
+
+      const scale = needsResize
+        ? maxDimension / Math.max(img.naturalWidth, img.naturalHeight)
+        : 1;
+      const drawW = Math.max(1, Math.round(img.naturalWidth * scale));
+      const drawH = Math.max(1, Math.round(img.naturalHeight * scale));
+
       const swap = normalized === 90 || normalized === 270;
       const canvas = document.createElement('canvas');
-      canvas.width = swap ? img.naturalHeight : img.naturalWidth;
-      canvas.height = swap ? img.naturalWidth : img.naturalHeight;
+      canvas.width = swap ? drawH : drawW;
+      canvas.height = swap ? drawW : drawH;
       const ctx = canvas.getContext('2d');
       if (!ctx) {
-        resolve(dataUrl);
+        resolve({ dataUrl, mimeType });
         return;
       }
       ctx.fillStyle = '#ffffff';
@@ -71,15 +88,22 @@ export function rotateImageDataUrl(
       }
       ctx.translate(canvas.width / 2, canvas.height / 2);
       ctx.rotate((normalized * Math.PI) / 180);
-      ctx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2);
-      resolve(canvas.toDataURL('image/jpeg', 0.92));
+      ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+      resolve({
+        dataUrl: canvas.toDataURL('image/jpeg', 0.85),
+        mimeType: 'image/jpeg',
+      });
     };
-    img.onerror = () => resolve(dataUrl);
+    img.onerror = () => resolve({ dataUrl, mimeType });
     img.src = dataUrl;
   });
 }
 
-export function createThumbnailDataUrl(dataUrl: string, mimeType: string, maxWidth = 220): Promise<string | undefined> {
+export function createThumbnailDataUrl(
+  dataUrl: string,
+  mimeType: string,
+  maxWidth = 200
+): Promise<string | undefined> {
   if (!mimeType.startsWith('image/')) {
     return Promise.resolve(undefined);
   }
@@ -117,7 +141,6 @@ export function computeColumnNumericSum(rows: string[][], colIdx: number): numbe
         total += val;
       }
     } else if (!/total/i.test(raw)) {
-      // Non-numeric non-total string in this column means don't auto-sum
       return null;
     }
   }
