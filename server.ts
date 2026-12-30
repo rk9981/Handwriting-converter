@@ -50,7 +50,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Handwriting Converter server listening on http://0.0.0.0:${PORT}`);
+    console.log(`Photo to Excel and Word server listening on http://0.0.0.0:${PORT}`);
   });
 }
 

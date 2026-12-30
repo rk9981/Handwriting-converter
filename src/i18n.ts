@@ -1,11 +1,11 @@
 import type { UiLocale } from './types';
 
 const en = {
-  brandTitle: 'Handwriting to Excel and Word',
+  brandTitle: 'Photo to Excel and Word',
   navUpload: 'Upload',
   navHistory: 'History',
   newScan: 'Upload File',
-  heroTitle: 'Handwriting to Excel and Word',
+  heroTitle: 'Photo to Excel and Word',
   heroSubtitle:
     'Reads every line and every repeated word accurately, arranged cleanly in A4 size Excel or Word.',
   outputChoiceLabel: 'Choose Output Sheet Format',
@@ -101,11 +101,11 @@ const en = {
 };
 
 const hi: typeof en = {
-  brandTitle: 'Handwriting to Excel and Word',
+  brandTitle: 'Photo to Excel and Word',
   navUpload: 'अपलोड',
   navHistory: 'इतिहास',
   newScan: 'फ़ाइल अपलोड',
-  heroTitle: 'Handwriting to Excel and Word',
+  heroTitle: 'Photo to Excel and Word',
   heroSubtitle:
     'हर लाइन और बार-बार आए हर शब्द को सही पढ़ता है और A4 साइज में सुव्यवस्थित Excel या Word शीट देता है।',
   outputChoiceLabel: 'चुनें — शीट किसमें चाहिए?',

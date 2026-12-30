@@ -1,13 +1,17 @@
-# Handwriting to Excel and Word
+# Photo to Excel and Word
 
-Accurate handwriting reader that preserves **every line, word, spelling, Hindi matra, comma (`,`), and repeated word**, with compulsory **A4 Excel (`.xlsx`)** and **A4 Word (`.docx`)** folder display and downloads.
+Accurate photo/handwriting reader that prints **exact words, spellings, commas (`,`), columns, and matching text size** into clean A4 **Excel (`.xlsx`)** and **Word (`.docx`)** sheets.
 
-## Deploying via GitHub & Netlify
+## How to Set `GEMINI_API_KEY` on Netlify & Redeploy
 
-This project includes `netlify.toml` and serverless functions under `netlify/functions/` (`ocr.ts`, `refine.ts`, `health.ts`) sharing the exact same OCR engine (`lib/ocrService.ts`).
+This app keeps `GEMINI_API_KEY` securely on the server (`netlify/functions/ocr.ts`), so it is **not** stored inside GitHub/ZIP files. Follow these steps once on Netlify:
 
-1. Push this repository to GitHub and connect it to Netlify.
-2. Netlify automatically uses `netlify.toml` (`npm run build`, publish `dist`, functions `netlify/functions`).
-3. In **Netlify → Site configuration → Environment variables**, add:
-   - `GEMINI_API_KEY` = your Gemini API key
-4. Trigger a **redeploy** so the environment variable takes effect. Accurate Gemini vision OCR, line/word/comma counts, and A4 Excel/Word exports will then work identically to the preview.
+1. Open your site in **Netlify**.
+2. Go to **Site configuration → Environment variables**.
+3. Click **Add a variable** → **Add a single variable**:
+   - **Key**: `GEMINI_API_KEY`
+   - **Value**: paste your Gemini API key (without extra quotes or spaces)
+   - Click **Create variable**
+4. Go to **Deploys → Trigger deploy → Clear cache and deploy site**.
+
+After that redeploy finishes, `/api/ocr` will read photos accurately in ~3–4 seconds and print line-wise, column-wise A4 Excel & Word sheets.
